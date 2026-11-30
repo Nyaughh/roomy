@@ -136,6 +136,7 @@ export function Suggestions({
   };
 
   const clean = async () => {
+    if (running) return;
     setRunning(true);
     try {
       const selections = list.flatMap((s) =>
@@ -192,7 +193,8 @@ export function Suggestions({
           {loading ? <span className="spinner" /> : <RefreshCw />}
         </button>
         <button className="btn primary lg" disabled={!selCount || running} onClick={() => setReviewing(true)}>
-          Review & clean
+          {running && <span className="spinner" />}
+          {running ? "Cleaning…" : "Review & clean"}
         </button>
       </div>
 
@@ -372,12 +374,13 @@ export function Suggestions({
           wide
           title={`Clean up ${bytes(total)}?`}
           description="Here's exactly what Roomy will remove. Nothing happens until you confirm."
-          onClose={() => !running && setReviewing(false)}
+          // Closing never waits on the clean: it keeps going and the result shows when it's done.
+          onClose={() => setReviewing(false)}
           footer={
             <>
-              <span className="left">{plural(selCount, "item")}</span>
-              <button className="btn" onClick={() => setReviewing(false)} disabled={running} data-autofocus>
-                Cancel
+              <span className="left">{running ? "You can close this; cleaning continues." : plural(selCount, "item")}</span>
+              <button className="btn" onClick={() => setReviewing(false)} data-autofocus>
+                {running ? "Close" : "Cancel"}
               </button>
               <button className="btn primary" onClick={clean} disabled={running}>
                 {running && <span className="spinner" />}

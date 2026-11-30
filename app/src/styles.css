@@ -90,6 +90,106 @@ input {
   white-space: nowrap;
 }
 
+/* ---------- Window frame and title bar ---------- */
+
+:root {
+  --titlebar-h: 36px;
+  --titlebar-close: #c42b1c;
+}
+/* macOS: room for the native traffic lights, which sit centered in the bar. */
+:root[data-platform="mac"] {
+  --titlebar-h: 38px;
+}
+
+.frame {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+.frame-body {
+  flex: 1;
+  min-height: 0;
+}
+.titlebar {
+  flex: none;
+  height: var(--titlebar-h);
+  /* Title centered in the window, like the product shot on the site. */
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  color: var(--ink);
+  /* Above dialogs' dim backdrop, which starts below the bar. */
+  position: relative;
+  z-index: 75;
+}
+.tb-title {
+  grid-column: 2;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-2);
+  letter-spacing: -0.005em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.titlebar.blurred .tb-title,
+.titlebar.blurred .tb-btn:not(:hover):not(.is-hover):not(.is-pressed) {
+  opacity: 0.55;
+}
+.tb-controls {
+  grid-column: 3;
+  justify-self: end;
+  display: flex;
+  align-self: stretch;
+}
+.tb-btn {
+  width: 46px;
+  height: 100%;
+  display: grid;
+  place-items: center;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink-2);
+  cursor: default;
+  transition:
+    background-color var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease);
+}
+.tb-btn svg {
+  width: 10px;
+  height: 10px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1;
+  shape-rendering: geometricPrecision;
+}
+.tb-btn:hover,
+.tb-btn.is-hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.tb-btn:active,
+.tb-btn.is-pressed {
+  background: color-mix(in srgb, var(--ink) 9%, transparent);
+  color: var(--ink);
+}
+.tb-btn.close:hover {
+  background: var(--titlebar-close);
+  color: #fff;
+}
+.tb-btn.close:active {
+  background: color-mix(in srgb, var(--titlebar-close) 88%, #fff);
+  color: #fff;
+}
+.tb-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+  border-radius: 0;
+}
+
 /* ---------- Buttons ---------- */
 
 .btn {
@@ -957,12 +1057,17 @@ input {
 
 .overlay {
   position: fixed;
-  inset: 0;
+  /* Below the title bar, so the window can always be moved, minimized or closed. */
+  inset: var(--titlebar-h, 0px) 0 0 0;
   z-index: 70;
   background: rgba(27, 26, 23, 0.32);
-  display: grid;
-  place-items: center;
+  /* Flex plus auto margins centers the dialog but never pushes it off screen:
+     with a grid, a long dialog grew its row and was centered thousands of
+     pixels below the window, leaving only the dimmed backdrop visible. */
+  display: flex;
   padding: 24px;
+  overflow: auto;
+  overscroll-behavior: contain;
   animation: fade 0.15s;
 }
 @keyframes fade {
@@ -971,15 +1076,25 @@ input {
   }
 }
 .dialog {
+  margin: auto;
+  flex: none;
   width: min(600px, 100%);
-  max-height: min(760px, 100%);
+  max-height: min(760px, calc(100vh - var(--titlebar-h, 0px) - 48px));
+  min-height: 0;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
   background: var(--surface);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow);
   animation: pop 0.18s var(--ease);
+}
+.dialog.wide {
+  width: min(760px, 100%);
+}
+.dialog:focus {
+  outline: none;
 }
 .dialog-head {
   padding: 20px 22px 6px;
