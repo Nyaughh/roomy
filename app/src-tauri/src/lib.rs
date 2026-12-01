@@ -6,6 +6,7 @@ pub mod dupes;
 pub mod icons;
 pub mod safety;
 pub mod scan;
+pub mod snap;
 pub mod storage;
 pub mod suggest;
 pub mod system;
@@ -1258,6 +1259,29 @@ fn fmt_bytes(b: u64) -> String {
     }
 }
 
+/// Where the title bar's maximize button is, so Windows 11 can offer snap
+/// layouts on it. CSS pixels plus the page's device pixel ratio.
+#[tauri::command]
+fn set_maximize_button_rect(
+    window: tauri::WebviewWindow,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    scale: f64,
+) {
+    snap::set_rect(
+        &window,
+        snap::ButtonRect {
+            x,
+            y,
+            width,
+            height,
+            scale,
+        },
+    );
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let state = AppState {
@@ -1313,6 +1337,7 @@ pub fn run() {
             get_entity,
             get_icons,
             entity_action,
+            set_maximize_button_rect,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Roomy");

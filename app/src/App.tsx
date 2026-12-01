@@ -3,6 +3,7 @@ import { api, errorText, onScanDone, type AppInfo, type Summary } from "./api";
 import { Home } from "./components/Home";
 import { Results } from "./components/Results";
 import { Scanning } from "./components/Scanning";
+import { TitleBar } from "./components/TitleBar";
 import { ToastProvider, useToasts } from "./components/Toasts";
 import { UpdaterProvider } from "./components/Updater";
 
@@ -82,7 +83,12 @@ export function App() {
   return (
     <ToastProvider>
       <UpdaterProvider>
-        <Main />
+        <div className="frame">
+          <TitleBar />
+          <div className="frame-body">
+            <Main />
+          </div>
+        </div>
       </UpdaterProvider>
     </ToastProvider>
   );
