@@ -20,6 +20,8 @@ pub struct NodeInfo {
     pub denied: bool,
     pub hardlink: bool,
     pub mount: bool,
+    /// The folder, or something under it, changed and hasn't been rescanned.
+    pub stale: bool,
 }
 
 pub fn kind_name(k: u8) -> &'static str {
@@ -46,6 +48,7 @@ pub fn info(tree: &Tree, id: u32) -> NodeInfo {
         denied: n.flags & FLAG_DENIED != 0,
         hardlink: n.flags & FLAG_HARDLINK != 0,
         mount: n.flags & FLAG_MOUNT != 0,
+        stale: false,
     }
 }
 

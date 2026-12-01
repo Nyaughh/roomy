@@ -1,0 +1,172 @@
+---
+// "Copy for agents": the prompt that teaches any AI agent to use roomy-cli safely.
+// Single source: app/src/agent-prompt.md, read at build time. Never paste a copy of it here.
+import prompt from "../../../app/src/agent-prompt.md?raw";
+import Icon from "./Icon.astro";
+---
+
+<section id="agents" class="section agents" aria-labelledby="agents-title">
+  <div class="container cols">
+    <div class="section-head">
+      <p class="kicker">For AI agents</p>
+      <h2 id="agents-title" class="title-1">Let your agent make room, with your OK.</h2>
+      <p class="lead">
+        One prompt teaches Claude, ChatGPT, Codex or any other agent to use <code>roomy-cli</code>: dry-run first, show
+        you the list, and delete only what you approve. Paste it as-is; there's nothing to install for the prompt itself.
+      </p>
+      <div class="actions" data-agent-copy>
+        <button type="button" class="btn btn-primary copy" hidden>
+          <Icon name="copy" size={18} />
+          <span class="label">Copy for agents</span>
+        </button>
+        <a class="link-arrow" href="#agent-prompt">Read the prompt <Icon name="arrow-right" /></a>
+        <span class="sr-only" role="status"></span>
+      </div>
+      <ul class="more">
+        <li>The same button is in the app.</li>
+        <li><code>roomy-cli agent-prompt</code> prints it.</li>
+        <li>
+          <code>roomy-cli skill install</code> saves it as a skill, <code>~/.agents/skills/roomy/SKILL.md</code>, for
+          agents that load skills.
+        </li>
+      </ul>
+    </div>
+
+    <figure class="sheet">
+      <figcaption class="sheet-head">
+        <span class="sh-t">Agent prompt</span>
+        <span class="sh-s">Markdown · plain text works too</span>
+      </figcaption>
+      <pre id="agent-prompt" tabindex="0" aria-label="The Roomy agent prompt" data-agent-prompt>{prompt}</pre>
+    </figure>
+  </div>
+</section>
+
+<script>
+  document.querySelectorAll<HTMLElement>("[data-agent-copy]").forEach((field) => {
+    const button = field.querySelector("button");
+    const label = button?.querySelector(".label");
+    const status = field.querySelector('[role="status"]');
+    const text = document.querySelector<HTMLElement>("[data-agent-prompt]");
+    if (!button || !label || !status || !text) return;
+    button.hidden = false;
+    let reset: number;
+    button.addEventListener("click", async () => {
+      window.clearTimeout(reset);
+      try {
+        await navigator.clipboard.writeText(text.textContent ?? "");
+        label.textContent = "Copied";
+        status.textContent = "Agent prompt copied. Paste it into your agent.";
+      } catch {
+        // No clipboard access: select the prompt so a key press copies it.
+        const range = document.createRange();
+        range.selectNodeContents(text);
+        const selection = window.getSelection();
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+        text.focus({ preventScroll: true });
+        text.scrollIntoView({ block: "nearest" });
+        const mac = document.documentElement.dataset.os === "mac";
+        label.textContent = mac ? "Press ⌘C" : "Press Ctrl+C";
+        status.textContent = `The prompt is selected. Press ${mac ? "Command" : "Control"} C to copy it.`;
+      }
+      reset = window.setTimeout(() => {
+        label.textContent = "Copy for agents";
+        status.textContent = "";
+      }, 2400);
+    });
+  });
+</script>
+
+<style>
+  .cols {
+    display: grid;
+    grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
+    gap: clamp(2rem, 6vw, 5rem);
+    align-items: start;
+  }
+  .lead code {
+    white-space: nowrap;
+  }
+  .lead code,
+  .more code {
+    padding: 0.05rem 0.35rem;
+    border-radius: 6px;
+    background: var(--sunken);
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 1rem 1.5rem;
+    margin-top: 2rem;
+  }
+  .copy[hidden] {
+    display: none;
+  }
+  .copy .label {
+    min-width: 8.5ch;
+    text-align: left;
+  }
+  .more {
+    display: grid;
+    gap: 0.5rem;
+    margin: 2rem 0 0;
+    padding: 1.1rem 0 0;
+    border-top: 1px solid var(--line);
+    list-style: none;
+    color: var(--ink-2);
+    font-size: 0.9375rem;
+  }
+
+  .sheet {
+    margin: 0;
+    border-radius: var(--radius-card);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    box-shadow: var(--shadow-window);
+    overflow: hidden;
+    scroll-margin-top: 80px;
+  }
+  .sheet-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.25rem 1rem;
+    padding: 1rem 1.25rem 0.9rem;
+    border-bottom: 1px solid var(--line);
+  }
+  .sh-t {
+    font-weight: 600;
+    font-size: 1.05rem;
+  }
+  .sh-s {
+    color: var(--ink-3);
+    font-size: 0.85rem;
+  }
+  pre {
+    margin: 0;
+    max-height: min(32rem, 70vh);
+    overflow: auto;
+    padding: 1.1rem 1.25rem 1.25rem;
+    font-family: var(--font-mono);
+    font-size: 0.82rem;
+    line-height: 1.6;
+    color: var(--ink-2);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    scroll-margin-top: 80px;
+  }
+  pre:focus-visible {
+    outline-offset: -2px;
+  }
+
+  @media (max-width: 900px) {
+    .cols {
+      grid-template-columns: 1fr;
+    }
+  }
+</style>

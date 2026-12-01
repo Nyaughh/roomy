@@ -24,16 +24,87 @@ pub enum Mode {
     Permanent,
 }
 
+/// Why something wasn't removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Reason {
+    /// Open in another app.
+    InUse,
+    /// No permission (or, on Windows, sometimes in use).
+    Permission,
+    /// A system file, a mounted drive, or outside what Roomy may touch.
+    Protected,
+    /// Only an administrator can clean it.
+    NeedsAdmin,
+    /// Newer than the suggestion's minimum age, so kept on purpose.
+    Recent,
+    /// A link (junction or symlink) Roomy won't follow.
+    Link,
+    /// Already gone.
+    NotFound,
+    /// The clean was stopped before this was reached.
+    Cancelled,
+    Error,
+}
+
+impl Reason {
+    pub fn of(e: &io::Error) -> Reason {
+        match e.raw_os_error() {
+            // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION
+            Some(32) | Some(33) if cfg!(windows) => return Reason::InUse,
+            #[cfg(unix)]
+            Some(libc::EBUSY) | Some(libc::ETXTBSY) => return Reason::InUse,
+            _ => {}
+        }
+        match e.kind() {
+            io::ErrorKind::PermissionDenied => Reason::Permission,
+            io::ErrorKind::NotFound => Reason::NotFound,
+            _ => Reason::Error,
+        }
+    }
+}
+
+/// One thing that couldn't be removed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Failure {
+    pub path: String,
+    pub code: Reason,
+    pub message: String,
+}
+
+/// Counters a clean can watch while a delete runs on another thread.
+#[derive(Debug, Default)]
+pub struct Live {
+    pub freed: std::sync::atomic::AtomicU64,
+    pub removed: std::sync::atomic::AtomicU64,
+    pub current: parking_lot::Mutex<Option<String>>,
+}
+
+/// Examples of failures kept per item; the counts are always complete.
+pub const MAX_FAILURES: usize = 20;
+
 #[derive(Debug, Default, Clone)]
 pub struct Stats {
     pub removed: u64,
     pub failed: u64,
     pub first_error: Option<String>,
+    /// The reason for `first_error`.
+    pub first_code: Option<Reason>,
+    /// Up to [`MAX_FAILURES`] examples, with their reasons.
+    pub failures: Vec<Failure>,
+    /// Files left alone because they're newer than the minimum age.
+    pub kept_recent: u64,
     /// Space really given back: files that had no other name (link count 1)
     /// when they were removed.
     pub freed_bytes: u64,
     /// Removed names whose data is still reachable through another hard link.
     pub shared_bytes: u64,
+    /// Checked between the top-level entries of a folder being emptied: when
+    /// set, the rest is left untouched and `cancelled` is reported.
+    pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub cancelled: bool,
+    pub live: Option<std::sync::Arc<Live>>,
 }
 
 impl Stats {
@@ -44,21 +115,54 @@ impl Stats {
         } else {
             self.freed_bytes += bytes;
         }
+        if let Some(l) = &self.live {
+            use std::sync::atomic::Ordering::Relaxed;
+            l.removed.fetch_add(1, Relaxed);
+            if links <= 1 {
+                l.freed.fetch_add(bytes, Relaxed);
+            }
+        }
+    }
+
+    fn stop_requested(&mut self) -> bool {
+        let stop = self
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+        if stop {
+            self.cancelled = true;
+        }
+        stop
+    }
+
+    fn note(&mut self, entry: &Path) {
+        if let Some(l) = &self.live {
+            *l.current.lock() = Some(entry.display().to_string());
+        }
     }
 }
 
 impl Stats {
     fn fail(&mut self, path: &Path, e: &io::Error) {
-        self.failed += 1;
-        if self.first_error.is_none() {
-            self.first_error = Some(describe(path, e));
-        }
+        self.fail_as(Reason::of(e), path, describe(path, e));
     }
 
     fn fail_msg(&mut self, msg: impl Into<String>) {
+        self.fail_as(Reason::Error, Path::new(""), msg.into());
+    }
+
+    pub fn fail_as(&mut self, code: Reason, path: &Path, msg: String) {
         self.failed += 1;
         if self.first_error.is_none() {
-            self.first_error = Some(msg.into());
+            self.first_error = Some(msg.clone());
+            self.first_code = Some(code);
+        }
+        if self.failures.len() < MAX_FAILURES {
+            self.failures.push(Failure {
+                path: path.display().to_string(),
+                code,
+                message: msg,
+            });
         }
     }
 }
@@ -165,13 +269,23 @@ pub fn remove_tree(path: &Path, min_age: Option<Duration>, stats: &mut Stats) {
 
 /// Delete one item after checking it against the guard.
 pub fn delete_path(guard: &Guard, path: &Path, mode: Mode) -> Result<Stats, String> {
+    delete_path_with(guard, path, mode, Stats::default())
+}
+
+/// [`delete_path`], counting into `stats` (which may carry live counters).
+pub fn delete_path_with(
+    guard: &Guard,
+    path: &Path,
+    mode: Mode,
+    mut stats: Stats,
+) -> Result<Stats, String> {
     // Everything below acts on the location this check verified.
     let Some(pin) = guard.check_pinned(path)? else {
-        return Ok(Stats::default());
+        return Ok(stats);
     };
     let md = match fs::symlink_metadata(path) {
         Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Stats::default()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(stats),
         Err(e) => return Err(describe(path, &e)),
     };
     if (is_link(&md) || md.is_dir()) && is_mount_point(path) {
@@ -189,7 +303,7 @@ pub fn delete_path(guard: &Guard, path: &Path, mode: Mode) -> Result<Stats, Stri
     }
     match mode {
         Mode::Permanent => {
-            let mut stats = Stats::default();
+            stats.note(path);
             sys::remove_path(path, &pin, None, &mut stats);
             Ok(stats)
         }
@@ -207,10 +321,8 @@ pub fn delete_path(guard: &Guard, path: &Path, mode: Mode) -> Result<Stats, Stri
                     }
                 )
             })?;
-            Ok(Stats {
-                removed: 1,
-                ..Default::default()
-            })
+            stats.removed += 1;
+            Ok(stats)
         }
     }
 }
@@ -222,9 +334,20 @@ pub fn delete_contents(
     dir: &Path,
     min_age: Option<Duration>,
 ) -> Result<Stats, String> {
+    delete_contents_with(guard, dir, min_age, Stats::default())
+}
+
+/// [`delete_contents`], counting into `stats` (which may carry live counters
+/// and a cancel flag, checked between the folder's top-level entries).
+pub fn delete_contents_with(
+    guard: &Guard,
+    dir: &Path,
+    min_age: Option<Duration>,
+    mut stats: Stats,
+) -> Result<Stats, String> {
     let md = match fs::symlink_metadata(dir) {
         Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Stats::default()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(stats),
         Err(e) => return Err(describe(dir, &e)),
     };
     if is_link(&md) {
@@ -253,7 +376,6 @@ pub fn delete_contents(
             dir.display()
         ));
     };
-    let mut stats = Stats::default();
     if !md.is_dir() {
         guard.check(dir)?;
         remove_tree(dir, min_age, &mut stats);
@@ -470,10 +592,14 @@ mod sys {
         if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 && tag & 0x2000_0000 != 0 {
             // A link: remove the link itself, never what it points to.
             if tag == IO_REPARSE_TAG_MOUNT_POINT && is_mount_point(path) {
-                return stats.fail_msg(format!(
-                    "Skipped {}: another drive is mounted there.",
-                    path.display()
-                ));
+                return stats.fail_as(
+                    Reason::Protected,
+                    path,
+                    format!(
+                        "Skipped {}: another drive is mounted there.",
+                        path.display()
+                    ),
+                );
             }
             match delete(&h) {
                 Ok(()) => stats.removed += 1,
@@ -509,13 +635,18 @@ mod sys {
             .map(|n| is_protected_name(&n.to_string_lossy()))
             .unwrap_or(false)
         {
-            return stats.fail_msg(format!("Kept {}: it's a system file.", path.display()));
+            return stats.fail_as(
+                Reason::Protected,
+                path,
+                format!("Kept {}: it's a system file.", path.display()),
+            );
         }
         if min_age.is_some() {
             let young = basic(&h)
                 .map(|b| !older_than_secs(filetime_to_unix(b.LastWriteTime), min_age))
                 .unwrap_or(true);
             if young {
+                stats.kept_recent += 1;
                 return;
             }
         }
@@ -575,8 +706,12 @@ mod sys {
         // `h` pins the folder for the whole operation.
         for e in enumerate_handle(h.0)? {
             let child = dir.join(&e.name);
+            if stats.stop_requested() {
+                break;
+            }
+            stats.note(&child);
             if let Err(reason) = check(&child) {
-                stats.fail_msg(reason);
+                stats.fail_as(Reason::Protected, &child, reason);
                 continue;
             }
             match open(&child) {
@@ -767,9 +902,14 @@ mod sys {
         let is_symlink = st.st_mode & libc::S_IFMT == libc::S_IFLNK;
         if !is_symlink {
             if is_protected_name(&String::from_utf8_lossy(name.to_bytes())) {
-                return stats.fail_msg(format!("Kept {}: it's a system file.", display.display()));
+                return stats.fail_as(
+                    Reason::Protected,
+                    display,
+                    format!("Kept {}: it's a system file.", display.display()),
+                );
             }
             if !older_than_secs(mtime(&st), min_age) {
+                stats.kept_recent += 1;
                 return;
             }
         }
@@ -840,8 +980,12 @@ mod sys {
         let dev = ids(&st).0;
         for c in list(fd.as_raw_fd())? {
             let child = dir.join(&c);
+            if stats.stop_requested() {
+                break;
+            }
+            stats.note(&child);
             if let Err(reason) = check(&child) {
-                stats.fail_msg(reason);
+                stats.fail_as(Reason::Protected, &child, reason);
                 continue;
             }
             let cn = cstr(&c)?;

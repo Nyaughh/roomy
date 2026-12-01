@@ -46,6 +46,12 @@ export interface Summary {
   elapsedMs: number;
   elevated: boolean;
   generation: number;
+  /** Epoch ms of the last applied change (or the scan's end). */
+  lastUpdated: number;
+  /** True while Roomy watches the scanned folders for changes. */
+  watching: boolean;
+  /** Folders with changes not applied yet (too big to rescan on their own). */
+  staleCount: number;
 }
 
 export interface ScanProgress {
@@ -77,6 +83,8 @@ export interface NodeInfo {
   denied: boolean;
   hardlink: boolean;
   mount: boolean;
+  /** The folder, or something under it, changed since Roomy last looked. */
+  stale: boolean;
 }
 
 export interface Children {
@@ -166,15 +174,127 @@ export interface Suggestion {
   settingsUri: string | null;
 }
 
-export interface CleanReport {
-  freed: number;
-  /** Removed names whose data is still used through another hard link. */
-  shared: number;
-  cleaned: number;
-  failed: number;
-  errors: string[];
-  summary: Summary | null;
+export type CleanCategory = SuggestionCategory;
+/** contents = empty the folder, whole = remove the item, recycleBin = empty the bin. */
+export type CleanAction = "contents" | "whole" | "recycleBin";
+
+/** One thing a clean acts on, known before it starts. */
+export interface CleanItem {
+  index: number;
+  suggestionId: string;
+  title: string;
+  category: CleanCategory;
+  label: string;
+  /** "recycle-bin" for the bin. */
+  path: string;
+  size: number;
+  files: number;
+  action: CleanAction;
+  mode: Mode;
+  /** Files newer than this are kept. */
+  minAgeHours: number | null;
+  needsAdmin?: boolean;
 }
+
+export type ReasonCode =
+  | "in-use"
+  | "permission"
+  | "protected"
+  | "needs-admin"
+  | "recent"
+  | "link"
+  | "not-found"
+  | "cancelled"
+  | "error";
+
+export interface Failure {
+  path: string;
+  code: ReasonCode;
+  message: string;
+}
+
+export type ItemStatus = "removed" | "partial" | "skipped" | "failed";
+
+export interface ItemOutcome {
+  index: number;
+  status: ItemStatus;
+  /** Bytes really given back. */
+  freed: number;
+  /** Removed names whose data lives on through another hard link. */
+  shared: number;
+  removedFiles: number;
+  failedFiles: number;
+  /** Files kept because they're newer than minAgeHours. */
+  keptRecent: number;
+  code: ReasonCode | null;
+  reason: string | null;
+  /** Up to 20 examples. */
+  failures: Failure[];
+}
+
+export interface CleanTotals {
+  items: number;
+  removed: number;
+  partial: number;
+  skipped: number;
+  failed: number;
+  freed: number;
+  shared: number;
+  removedFiles: number;
+}
+
+/** One clean run; also what the history stores. */
+export interface CleanRecord {
+  id: string;
+  source: "app" | "cli";
+  version: string;
+  startedAt: number;
+  /** null while running. */
+  finishedAt: number | null;
+  cancelled: boolean;
+  items: CleanItem[];
+  /** Same order as items; null = not reached yet. */
+  outcomes: (ItemOutcome | null)[];
+  totals: CleanTotals;
+}
+
+export interface HistoryEntry {
+  id: string;
+  source: "app" | "cli";
+  startedAt: number;
+  finishedAt: number | null;
+  cancelled: boolean;
+  totals: CleanTotals;
+  /** Distinct suggestion titles. */
+  titles: string[];
+}
+
+export type CleanEvent =
+  | { type: "item-start"; runId: string; index: number }
+  | {
+      type: "progress";
+      runId: string;
+      index: number;
+      /** Totals for the whole run so far. */
+      freed: number;
+      removedFiles: number;
+      currentFile: string | null;
+    }
+  | { type: "item-done"; runId: string; outcome: ItemOutcome }
+  | { type: "done"; runId: string; record: CleanRecord; summary: Summary | null };
+
+export interface LiveStatus {
+  /** false: not watchable here, only free space is live. */
+  watching: boolean;
+  lastUpdated: number;
+  stale: { id: number; path: string }[];
+  pending: number;
+}
+
+export type LiveEvent =
+  | { type: "usage"; total: number; free: number; at: number }
+  | { type: "updated"; summary: Summary; paths: string[]; at: number }
+  | { type: "stale"; status: LiveStatus };
 
 export interface DupeFile {
   id: number;
@@ -204,8 +324,16 @@ export const api = {
   fileTypes: () => invoke<TypeStat[]>("file_types"),
   deleteNodes: (ids: number[], mode: Mode) => invoke<DeleteReport>("delete_nodes", { ids, mode }),
   suggestions: () => invoke<Suggestion[]>("get_suggestions"),
-  cleanSuggestions: (selections: { suggestionId: string; path: string }[]) =>
-    invoke<CleanReport>("clean_suggestions", { selections }),
+  startClean: (selections: { suggestionId: string; path: string }[]) =>
+    invoke<CleanRecord>("start_clean", { selections }),
+  cancelClean: () => invoke<void>("cancel_clean"),
+  cleanStatus: () => invoke<CleanRecord | null>("clean_status"),
+  cleanHistory: (limit?: number) => invoke<HistoryEntry[]>("clean_history", { limit }),
+  cleanHistoryEntry: (id: string) => invoke<CleanRecord>("clean_history_entry", { id }),
+  openHistoryFolder: () => invoke<void>("open_history_folder"),
+  refreshNode: (id: number) => invoke<Summary>("refresh_node", { id }),
+  /** null when nothing is scanned. */
+  liveStatus: () => invoke<LiveStatus | null>("live_status"),
   findDuplicates: () => invoke<DupeGroup[]>("find_duplicates"),
   cancelDuplicates: () => invoke<void>("cancel_duplicates"),
 };
@@ -220,6 +348,14 @@ export function onScanDone(cb: (d: ScanDone) => void): Promise<UnlistenFn> {
 
 export function onDupesProgress(cb: (p: { done: number; total: number }) => void): Promise<UnlistenFn> {
   return listen<{ done: number; total: number }>("dupes-progress", (e) => cb(e.payload));
+}
+
+export function onCleanEvent(cb: (e: CleanEvent) => void): Promise<UnlistenFn> {
+  return listen<CleanEvent>("clean-event", (e) => cb(e.payload));
+}
+
+export function onLiveEvent(cb: (e: LiveEvent) => void): Promise<UnlistenFn> {
+  return listen<LiveEvent>("live-event", (e) => cb(e.payload));
 }
 
 export function errorText(e: unknown): string {

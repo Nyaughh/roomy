@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
 import { FileStack, HardDrive, House, LayoutGrid, ListChecks, PieChart, RotateCw } from "lucide-react";
 import { api, errorText, type AppInfo, type Suggestion, type Summary } from "../api";
+import type { Live } from "../live";
 import { bytes, count, duration, percent, plural } from "../format";
 import { DeleteProvider } from "./DeleteFlow";
 import { Dialog } from "./Dialog";
 import { Explorer } from "./Explorer";
+import { Freshness } from "./Freshness";
 import { Largest } from "./Largest";
 import { Mark } from "./Logo";
 import { Storage } from "./Storage";
@@ -19,12 +21,14 @@ type Tab = "storage" | "explore" | "types" | "largest" | "suggestions";
 export function Results({
   info,
   summary,
+  live,
   setSummary,
   onRescan,
   onHome,
 }: {
   info: AppInfo | null;
   summary: Summary;
+  live: Live;
   setSummary: (s: Summary) => void;
   onRescan: () => void;
   onHome: () => void;
@@ -173,6 +177,7 @@ export function Results({
               </div>
             </div>
             <div className="spacer" />
+            <Freshness summary={summary} live={live} onSummary={setSummary} />
             {info?.platform === "windows" && !info.elevated && summary.deniedDirs > 0 && (
               <button
                 className="btn ghost sm"
@@ -204,7 +209,9 @@ export function Results({
                 }}
               />
             )}
-            {tab === "explore" && <Explorer summary={summary} currentId={currentId} setCurrentId={setCurrentId} />}
+            {tab === "explore" && (
+              <Explorer summary={summary} currentId={currentId} setCurrentId={setCurrentId} onSummary={setSummary} />
+            )}
             {tab === "types" && <Types summary={summary} />}
             {tab === "largest" && <Largest summary={summary} />}
             {visited.has("suggestions") && (

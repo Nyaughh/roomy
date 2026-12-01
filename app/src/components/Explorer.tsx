@@ -9,6 +9,7 @@ import {
   FolderSearch,
   HardDrive,
   Link2,
+  RefreshCw,
   ShieldAlert,
   Trash2,
   Undo2,
@@ -48,10 +49,12 @@ export function Explorer({
   summary,
   currentId,
   setCurrentId,
+  onSummary,
 }: {
   summary: Summary;
   currentId: number;
   setCurrentId: (id: number) => void;
+  onSummary?: (s: Summary) => void;
 }) {
   const toasts = useToasts();
   const del = useDelete();
@@ -64,8 +67,25 @@ export function Explorer({
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [limit, setLimit] = useState(5000);
   const [selDetails, setSelDetails] = useState<NodeDetails[]>([]);
+  const [refreshing, setRefreshing] = useState<number | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const gen = summary.generation;
+
+  /** Count one folder again now, without a full rescan. */
+  const refresh = useCallback(
+    async (id: number) => {
+      setRefreshing(id);
+      try {
+        const s = await api.refreshNode(id);
+        onSummary?.(s);
+      } catch (e) {
+        toasts.err(errorText(e));
+      } finally {
+        setRefreshing(null);
+      }
+    },
+    [onSummary, toasts],
+  );
 
   useEffect(() => {
     let alive = true;
@@ -238,9 +258,25 @@ export function Explorer({
         <aside className="list-panel" aria-label="Items in this folder">
           <div className="list-head">
             <span className="total">{bytes(parentSize)}</span>
-            <span className="muted">
+            <span className="muted grow-1">
               in {plural(items.length + (kids?.rest?.count ?? 0), "item")} · {count(kids?.parent.files ?? 0)} files
             </span>
+            {kids?.parent.stale && (
+              <span className="stale-note" title="Something in this folder changed since Roomy last counted it">
+                <i className="stale-dot" aria-hidden /> Changed
+              </span>
+            )}
+            {kids && kids.parent.kind === "dir" && (
+              <button
+                className="btn ghost sm icon-btn"
+                onClick={() => refresh(currentId)}
+                disabled={refreshing != null}
+                title="Refresh this folder"
+                aria-label="Refresh this folder"
+              >
+                {refreshing === currentId ? <span className="spinner" /> : <RefreshCw />}
+              </button>
+            )}
           </div>
           <div
             className="list-scroll"
@@ -309,6 +345,11 @@ export function Explorer({
                         <div className="rbar" aria-hidden>
                           <span style={{ width: percent(n.size, parentSize), background: deep }} />
                         </div>
+                        {n.stale && (
+                          <span className="stale-note" title="Changed since Roomy last counted it">
+                            <i className="stale-dot" aria-hidden /> Changed
+                          </span>
+                        )}
                         <span className="ellip">{subtitle(n)}</span>
                       </div>
                     </div>
@@ -380,7 +421,9 @@ export function Explorer({
           </div>
         </aside>
       </div>
-      {menu && <ContextMenu menu={menu} onClose={() => setMenu(null)} onOpen={open} />}
+      {menu && (
+        <ContextMenu menu={menu} onClose={() => setMenu(null)} onOpen={open} onRefresh={onSummary ? refresh : undefined} />
+      )}
     </>
   );
 }

@@ -59,9 +59,12 @@ p {
 }
 
 code,
-kbd {
+kbd,
+pre {
   font-family: var(--font-mono);
   font-size: 0.88em;
+  /* Show flags and Markdown as typed: no "--" or "|---|" ligatures (Cascadia Code, Fira Code, …). */
+  font-variant-ligatures: none;
 }
 
 :focus-visible {

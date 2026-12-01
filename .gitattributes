@@ -1,0 +1,2 @@
+# The agent prompt is embedded in the CLI, the skill and the site: keep it byte-identical everywhere.
+app/src/agent-prompt.md text eol=lf

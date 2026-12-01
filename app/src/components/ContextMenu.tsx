@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { FolderOpen, FolderSearch, ShieldAlert, Trash2, Undo2 } from "lucide-react";
+import { FolderOpen, FolderSearch, RefreshCw, ShieldAlert, Trash2, Undo2 } from "lucide-react";
 import { api, type NodeDetails } from "../api";
 import { binName, useDelete } from "./DeleteFlow";
 
@@ -13,10 +13,13 @@ export function ContextMenu({
   menu,
   onClose,
   onOpen,
+  onRefresh,
 }: {
   menu: MenuState;
   onClose: () => void;
   onOpen: (id: number) => void;
+  /** Count a folder again now. */
+  onRefresh?: (id: number) => void;
 }) {
   const [d, setD] = useState<NodeDetails | null>(null);
   const ref = useRef<HTMLDivElement>(null);
@@ -47,7 +50,7 @@ export function ContextMenu({
 
   if (!d) return null;
   const left = Math.min(menu.x, window.innerWidth - 240);
-  const top = Math.min(menu.y, window.innerHeight - 220);
+  const top = Math.min(menu.y, window.innerHeight - 260);
   const act = (f: () => void) => () => {
     onClose();
     f();
@@ -59,6 +62,12 @@ export function ContextMenu({
       {d.node.kind === "dir" && (
         <button role="menuitem" onClick={act(() => onOpen(d.node.id))}>
           <FolderOpen /> Open
+        </button>
+      )}
+      {d.node.kind === "dir" && !d.pseudo && onRefresh && (
+        <button role="menuitem" onClick={act(() => onRefresh(d.node.id))}>
+          <RefreshCw /> Refresh this folder
+          {d.node.stale && <span className="stale-note" style={{ marginLeft: "auto" }}>Changed</span>}
         </button>
       )}
       {!d.pseudo && (

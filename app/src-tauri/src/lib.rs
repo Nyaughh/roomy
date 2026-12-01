@@ -1,9 +1,12 @@
 //! Roomy: Tauri commands and app state.
 
 pub mod catalog;
+pub mod clean;
+pub mod cli;
 pub mod delete;
 pub mod dupes;
 pub mod icons;
+pub mod live;
 pub mod safety;
 pub mod scan;
 pub mod snap;
@@ -15,7 +18,7 @@ pub mod views;
 
 use delete::Mode;
 use parking_lot::{Mutex, RwLock};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,6 +58,12 @@ pub struct Summary {
     pub elapsed_ms: u64,
     pub elevated: bool,
     pub generation: u64,
+    /// When the numbers were last brought up to date (epoch ms).
+    pub last_updated: u64,
+    /// Changes on disk are being followed (false: only free space is live).
+    pub watching: bool,
+    /// Folders with changes that haven't been rescanned yet.
+    pub stale_count: usize,
 }
 
 struct ScanData {
@@ -65,6 +74,12 @@ struct ScanData {
     storage: Option<Arc<storage::Storage>>,
     /// NTFS master file table size, when Windows reports it.
     mft: Option<u64>,
+    /// Folders that changed but were too big to rescan automatically.
+    stale: Vec<PathBuf>,
+    /// Rescans add nodes (replaced ones are only marked deleted, since the UI
+    /// holds node ids), so automatic rescans stop once the tree reaches this
+    /// size; later changes are marked stale instead. Bounds memory.
+    node_budget: usize,
 }
 
 struct AppState {
@@ -73,6 +88,10 @@ struct AppState {
     cancel: Mutex<Arc<AtomicBool>>,
     suggestions: Mutex<Vec<suggest::Suggestion>>,
     dupes_cancel: Mutex<Arc<AtomicBool>>,
+    live: Mutex<Option<LiveRun>>,
+    cleaning: AtomicBool,
+    clean: Mutex<Option<Arc<Mutex<clean::CleanRecord>>>>,
+    clean_cancel: Mutex<Arc<AtomicBool>>,
     guard: safety::Guard,
     pool: Arc<rayon::ThreadPool>,
 }
@@ -300,6 +319,7 @@ fn start_scan(app: AppHandle, state: St, path: String) -> Result<(), String> {
     let cancel = Arc::new(AtomicBool::new(false));
     *state.cancel.lock() = cancel.clone();
     *state.suggestions.lock() = Vec::new();
+    *state.live.lock() = None;
     let pool = state.pool.clone();
     let app2 = app.clone();
     std::thread::Builder::new()
@@ -312,8 +332,18 @@ fn start_scan(app: AppHandle, state: St, path: String) -> Result<(), String> {
             let st = app2.state::<AppState>();
             let done = match result {
                 Ok(Some(data)) => {
-                    let summary = data.summary.clone();
+                    let (live_root, is_volume) = (
+                        PathBuf::from(&data.summary.root_path),
+                        data.summary.is_volume,
+                    );
                     *st.data.write() = Some(data);
+                    start_live(&app2, &live_root, is_volume);
+                    let summary = st
+                        .data
+                        .read()
+                        .as_ref()
+                        .map(|d| d.summary.clone())
+                        .unwrap_or_default();
                     ScanDone {
                         ok: true,
                         cancelled: false,
@@ -350,21 +380,13 @@ fn run_scan(
     root: PathBuf,
     cancel: Arc<AtomicBool>,
 ) -> Option<ScanData> {
-    let elevated = system::is_elevated();
-    if elevated {
-        system::enable_backup_privilege();
-    }
-    let is_volume = system::is_volume_root(&root);
-    let usage = if is_volume {
-        system::disk_usage(&root)
+    let progress = Arc::new(scan::Progress::default());
+    let started = Instant::now();
+    let used = if system::is_volume_root(&root) {
+        system::disk_usage(&root).map(|u| u.total.saturating_sub(u.free))
     } else {
         None
     };
-    let used = usage.map(|u| u.total.saturating_sub(u.free));
-    let progress = Arc::new(scan::Progress::default());
-    let ctx = scan::ScanCtx::new(&root, cancel.clone(), progress.clone());
-    let started = Instant::now();
-
     // Stream progress to the UI while the pool works.
     let finished = Arc::new(AtomicBool::new(false));
     let emitter = {
@@ -387,10 +409,33 @@ fn run_scan(
             }
         })
     };
-
-    let mut raw = pool.install(|| scan::scan_dir(&ctx, &root));
+    let data = scan_core(pool, root, cancel, progress);
     finished.store(true, Ordering::Relaxed);
     let _ = emitter.join();
+    data
+}
+
+/// Scan `root` into a tree with its summary (no UI): used by the app and the CLI.
+fn scan_core(
+    pool: &rayon::ThreadPool,
+    root: PathBuf,
+    cancel: Arc<AtomicBool>,
+    progress: Arc<scan::Progress>,
+) -> Option<ScanData> {
+    let elevated = system::is_elevated();
+    if elevated {
+        system::enable_backup_privilege();
+    }
+    let is_volume = system::is_volume_root(&root);
+    let usage = if is_volume {
+        system::disk_usage(&root)
+    } else {
+        None
+    };
+    let used = usage.map(|u| u.total.saturating_sub(u.free));
+    let ctx = scan::ScanCtx::new(&root, cancel.clone(), progress.clone());
+    let started = Instant::now();
+    let mut raw = pool.install(|| scan::scan_dir(&ctx, &root));
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
@@ -431,6 +476,9 @@ fn run_scan(
         elapsed_ms: started.elapsed().as_millis() as u64,
         elevated,
         generation: tree.generation,
+        last_updated: clean::now_ms(),
+        watching: live::can_watch(),
+        stale_count: 0,
     };
     // What's installed (registry, launchers). Cheap: no disk walk.
     let catalog = Arc::new(catalog::load());
@@ -440,7 +488,10 @@ fn run_scan(
         catalog,
         storage: None,
         mft,
+        stale: Vec::new(),
+        node_budget: 0,
     };
+    data.node_budget = data.tree.nodes.len() * 2 + 100_000;
     reconcile_gap(&mut data);
     data.summary.generation = data.tree.generation;
     Some(data)
@@ -453,6 +504,7 @@ fn cancel_scan(state: St) {
 
 #[tauri::command]
 fn close_scan(state: St) {
+    *state.live.lock() = None;
     *state.data.write() = None;
     *state.suggestions.lock() = Vec::new();
 }
@@ -478,7 +530,15 @@ fn get_summary(state: St) -> Option<Summary> {
 fn get_children(state: St, id: u32, limit: Option<usize>) -> Result<views::Children, String> {
     with_data(&state, |d| {
         live(&d.tree, id)?;
-        Ok(views::children(&d.tree, id, limit.unwrap_or(5000)))
+        let mut c = views::children(&d.tree, id, limit.unwrap_or(5000));
+        if !d.stale.is_empty() {
+            let marks = stale_marks(d);
+            c.parent.stale = marks.contains(&c.parent.id);
+            for n in &mut c.items {
+                n.stale = marks.contains(&n.id);
+            }
+        }
+        Ok(c)
     })
 }
 
@@ -521,8 +581,10 @@ fn get_node(state: St, id: u32) -> Result<NodeDetails, String> {
         } else {
             state.guard.check(&path).err()
         };
+        let mut node = views::info(&d.tree, id);
+        node.stale = !d.stale.is_empty() && stale_marks(d).contains(&id);
         Ok(NodeDetails {
-            node: views::info(&d.tree, id),
+            node,
             path: if pseudo {
                 String::new()
             } else {
@@ -762,111 +824,495 @@ async fn get_suggestions(app: AppHandle) -> Result<Vec<suggest::Suggestion>, Str
     .map_err(|e| e.to_string())?
 }
 
-#[derive(Debug, Deserialize)]
+/// The last event of a clean: the finished run and the refreshed scan.
+#[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
-struct CleanSelection {
-    suggestion_id: String,
-    path: String,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CleanReport {
-    /// Space really given back: removed files that had no other hard link
-    /// at the moment they were removed, plus what emptying the bin freed.
-    freed: u64,
-    /// Removed names whose data is still used through another hard link.
-    shared: u64,
-    cleaned: u32,
-    failed: u64,
-    errors: Vec<String>,
+struct CleanDone {
+    r#type: &'static str,
+    run_id: String,
+    record: clean::CleanRecord,
     summary: Option<Summary>,
 }
 
+/// Start cleaning the selected suggestion items in the background. Progress
+/// arrives as `clean-event`s; the returned run lists every item up front.
 #[tauri::command]
-async fn clean_suggestions(
+fn start_clean(
     app: AppHandle,
-    selections: Vec<CleanSelection>,
-) -> Result<CleanReport, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
-        let known = state.suggestions.lock().clone();
-        let mut freed = 0u64;
-        let mut shared = 0u64;
-        let mut bin_freed = 0u64;
-        let mut cleaned = 0u32;
-        let mut failed = 0u64;
-        let mut errors: Vec<String> = Vec::new();
-        let mut touched: Vec<PathBuf> = Vec::new();
-        for sel in selections {
-            // Only act on paths Roomy itself suggested.
-            let Some(s) = known.iter().find(|s| s.id == sel.suggestion_id) else {
-                continue;
-            };
-            if !s.items.iter().any(|i| i.path == sel.path) || s.action == suggest::Action::Guide {
-                continue;
-            }
-            if s.action == suggest::Action::RecycleBin {
-                let before = system::recycle_bin_size().map(|(b, _)| b).unwrap_or(0);
-                match system::empty_recycle_bin() {
-                    Ok(()) => {
-                        let after = system::recycle_bin_size().map(|(b, _)| b).unwrap_or(0);
-                        bin_freed += before.saturating_sub(after);
-                        cleaned += 1;
-                    }
-                    Err(e) => errors.push(e),
+    state: St,
+    selections: Vec<clean::Selection>,
+) -> Result<clean::CleanRecord, String> {
+    let items = clean::plan(&state.suggestions.lock(), &selections);
+    if items.is_empty() {
+        return Err("Nothing to clean: pick something Roomy suggested first.".into());
+    }
+    if state.cleaning.swap(true, Ordering::SeqCst) {
+        return Err("A clean is already running.".into());
+    }
+    let rec = Arc::new(Mutex::new(clean::CleanRecord::new(
+        clean::Source::App,
+        items,
+    )));
+    let cancel = Arc::new(AtomicBool::new(false));
+    *state.clean_cancel.lock() = cancel.clone();
+    *state.clean.lock() = Some(rec.clone());
+    let snapshot = rec.lock().clone();
+    let app2 = app.clone();
+    std::thread::Builder::new()
+        .name("roomy-clean".into())
+        .spawn(move || {
+            let st = app2.state::<AppState>();
+            let emit_app = app2.clone();
+            let touched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                clean::run(&rec, &st.guard, &clean::SystemBin, &cancel, &|e| {
+                    let _ = emit_app.emit("clean-event", e);
+                })
+            }))
+            .unwrap_or_default();
+            {
+                let mut r = rec.lock();
+                if r.finished_at.is_none() {
+                    r.finished_at = Some(clean::now_ms());
                 }
-                continue;
             }
-            let path = PathBuf::from(&sel.path);
-            let min_age = s.min_age_hours.map(|h| Duration::from_secs(h * 3600));
-            let res = match s.action {
-                suggest::Action::Contents => delete::delete_contents(&state.guard, &path, min_age),
-                _ => delete::delete_path(&state.guard, &path, s.delete_mode),
+            // Bring the scanned tree in line for everything touched.
+            let summary = {
+                let mut g = st.data.write();
+                g.as_mut().map(|d| {
+                    let items: Vec<(u32, PathBuf)> = touched
+                        .iter()
+                        .filter_map(|p| views::find_by_path(&d.tree, p).map(|id| (id, p.clone())))
+                        .collect();
+                    settle(d, &items);
+                    refresh_summary(d);
+                    d.summary.clone()
+                })
             };
-            match res {
-                Ok(stats) => {
-                    // Physical: counted per file from its link count at removal.
-                    freed += stats.freed_bytes;
-                    shared += stats.shared_bytes;
-                    cleaned += 1;
-                    failed += stats.failed;
-                    if let Some(e) = stats.first_error {
-                        if errors.len() < 20 {
-                            errors.push(e);
+            let record = rec.lock().clone();
+            // Never write into the user's folders while elevated (they could be
+            // redirected); the run is still shown, just not kept.
+            if !system::is_elevated() {
+                let _ = clean::save(&record);
+            }
+            st.cleaning.store(false, Ordering::SeqCst);
+            let _ = app2.emit(
+                "clean-event",
+                CleanDone {
+                    r#type: "done",
+                    run_id: record.id.clone(),
+                    record,
+                    summary,
+                },
+            );
+        })
+        .map_err(|e| {
+            state.cleaning.store(false, Ordering::SeqCst);
+            e.to_string()
+        })?;
+    Ok(snapshot)
+}
+
+/// Stop the running clean after the current item (or the current top-level
+/// entry of a folder being emptied).
+#[tauri::command]
+fn cancel_clean(state: St) {
+    state.clean_cancel.lock().store(true, Ordering::SeqCst);
+    // Shown at once ("Stopping…"), also to a view restored from clean_status.
+    if state.cleaning.load(Ordering::SeqCst) {
+        if let Some(r) = state.clean.lock().as_ref() {
+            r.lock().cancelled = true;
+        }
+    }
+}
+
+/// The running clean, or the last one of this session.
+#[tauri::command]
+fn clean_status(state: St) -> Option<clean::CleanRecord> {
+    state.clean.lock().as_ref().map(|r| r.lock().clone())
+}
+
+#[tauri::command]
+async fn clean_history(limit: Option<usize>) -> Vec<clean::HistoryEntry> {
+    tauri::async_runtime::spawn_blocking(move || clean::list(limit.unwrap_or(100)))
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn clean_history_entry(id: String) -> Result<clean::CleanRecord, String> {
+    tauri::async_runtime::spawn_blocking(move || clean::load(&id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn open_history_folder(app: AppHandle) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let dir = clean::history_dir();
+    if !system::is_elevated() {
+        let _ = std::fs::create_dir_all(&dir);
+    }
+    if !dir.is_dir() {
+        return Err("No clean history yet.".into());
+    }
+    app.opener()
+        .open_path(dir.to_string_lossy(), None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+/// The agent prompt (also used for the skill and the site): one source.
+#[tauri::command]
+fn agent_prompt() -> &'static str {
+    clean::AGENT_PROMPT
+}
+
+// ------------------------------------------------------------ live updates
+
+struct LiveRun {
+    stop: live::Stop,
+    pending: Arc<live::Pending>,
+    _watch: Option<live::Watch>,
+}
+
+impl Drop for LiveRun {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StalePath {
+    id: u32,
+    path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveStatus {
+    watching: bool,
+    last_updated: u64,
+    stale: Vec<StalePath>,
+    pending: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+enum LiveEvent {
+    #[serde(rename_all = "camelCase")]
+    Usage { total: u64, free: u64, at: u64 },
+    #[serde(rename_all = "camelCase")]
+    Updated {
+        summary: Box<Summary>,
+        paths: Vec<String>,
+        at: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    Stale { status: LiveStatus },
+}
+
+/// Totals after the tree changed, without touching the disk again.
+fn refresh_totals(d: &mut ScanData) {
+    reconcile_gap(d);
+    let gap_now: u64 = d
+        .tree
+        .children(0)
+        .filter(|&c| d.tree.nodes[c as usize].kind == KIND_GAP)
+        .map(|c| d.tree.nodes[c as usize].size)
+        .sum();
+    d.summary.scanned_bytes = d.tree.nodes[0].size.saturating_sub(gap_now);
+    d.summary.scanned_logical = d.tree.nodes[0].logical.saturating_sub(gap_now);
+    d.summary.files = d.tree.nodes[0].files as u64;
+    d.summary.generation = d.tree.generation;
+    d.summary.stale_count = d.stale.len();
+}
+
+fn status_of(d: &ScanData, pending: usize) -> LiveStatus {
+    LiveStatus {
+        watching: d.summary.watching,
+        last_updated: d.summary.last_updated,
+        stale: d
+            .stale
+            .iter()
+            .take(50)
+            .filter_map(|p| {
+                views::find_by_path(&d.tree, p).map(|id| StalePath {
+                    id,
+                    path: p.to_string_lossy().into_owned(),
+                })
+            })
+            .collect(),
+        pending,
+    }
+}
+
+/// Node ids that are stale or contain something stale.
+fn stale_marks(d: &ScanData) -> std::collections::HashSet<u32> {
+    let mut marks = std::collections::HashSet::new();
+    for p in &d.stale {
+        if let Some(id) = views::find_by_path(&d.tree, p) {
+            marks.extend(d.tree.ancestry(id));
+        }
+    }
+    marks
+}
+
+/// The scanned folder to rescan for a changed path: its parent folder (the
+/// one whose listing changed), or the nearest scanned folder above it.
+fn folder_for(d: &ScanData, changed: &Path) -> Option<(u32, PathBuf)> {
+    let root = PathBuf::from(&d.summary.root_path);
+    let mut cur = changed.parent()?;
+    loop {
+        if !cur.starts_with(&root) {
+            return None;
+        }
+        if let Some(id) = views::find_by_path(&d.tree, cur) {
+            let n = &d.tree.nodes[id as usize];
+            if n.kind == KIND_DIR && !d.tree.is_pseudo(id) {
+                return Some((id, cur.to_path_buf()));
+            }
+        }
+        cur = cur.parent()?;
+    }
+}
+
+/// A folder and its fresh listing (None: it's gone).
+type Rescanned = (PathBuf, Option<(RawDir, std::collections::HashSet<u64>)>);
+
+/// Bring the tree in line with the changed paths: small folders are rescanned
+/// (off-lock), big ones and the scanned root are marked stale. Returns the
+/// folders refreshed and whether the stale set changed, or None if nothing did.
+fn apply_changes(
+    data: &RwLock<Option<ScanData>>,
+    pending: &live::Pending,
+    changed: Vec<PathBuf>,
+    overflow: bool,
+) -> Option<(Vec<PathBuf>, bool)> {
+    let (rescan, mut new_stale) = {
+        let g = data.read();
+        let d = g.as_ref()?;
+        let folders = live::outermost(
+            changed
+                .iter()
+                .filter_map(|p| folder_for(d, p).map(|(_, f)| f))
+                .collect(),
+        );
+        let mut rescan = Vec::new();
+        let mut stale = Vec::new();
+        for f in folders {
+            let Some(id) = views::find_by_path(&d.tree, &f) else {
+                continue;
+            };
+            let too_big = d.tree.nodes[id as usize].files > live::AUTO_RESCAN_MAX_FILES
+                || d.tree.nodes.len() > d.node_budget;
+            if (id == 0 && d.summary.is_volume) || too_big {
+                stale.push(f);
+            } else if rescan.len() < live::MAX_RESCANS_PER_CYCLE {
+                rescan.push(f);
+            } else {
+                // Over budget: wait for the next cycle.
+                pending.add([f.join(".")]);
+            }
+        }
+        if overflow {
+            stale.push(PathBuf::from(&d.summary.root_path));
+        }
+        (rescan, stale)
+    };
+    if rescan.is_empty() && new_stale.is_empty() {
+        return None;
+    }
+    // Rescan without holding the lock.
+    let fresh: Vec<Rescanned> = rescan
+        .into_iter()
+        .map(|f| {
+            let scanned = std::fs::symlink_metadata(&f)
+                .ok()
+                .filter(|m| m.is_dir())
+                .map(|_| {
+                    let name = f
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    scan::rescan_dir(&f, name, Arc::new(AtomicBool::new(false)))
+                });
+            (f, scanned)
+        })
+        .collect();
+    let mut g = data.write();
+    let d = g.as_mut()?;
+    let mut done = Vec::new();
+    for (f, scanned) in fresh {
+        let Some(id) = views::find_by_path(&d.tree, &f) else {
+            continue;
+        };
+        match scanned {
+            Some((raw, dups)) => d.tree.replace_subtree_with_links(id, raw, dups),
+            None if id != 0 => d.tree.remove(id),
+            None => continue,
+        }
+        d.stale.retain(|s| !s.starts_with(&f));
+        done.push(f);
+    }
+    new_stale.retain(|s| !d.stale.contains(s));
+    let stale_changed = !new_stale.is_empty() || !done.is_empty();
+    d.stale.extend(new_stale);
+    d.stale = live::outermost(std::mem::take(&mut d.stale));
+    d.summary.last_updated = clean::now_ms();
+    refresh_totals(d);
+    Some((done, stale_changed))
+}
+
+/// Follow changes for the current scan until stopped: debounced folder
+/// rescans every 2 s, free space every 5 s.
+fn start_live(app: &AppHandle, root: &Path, is_volume: bool) {
+    let st = app.state::<AppState>();
+    let stop: live::Stop = Arc::new(AtomicBool::new(false));
+    let pending = Arc::new(live::Pending::default());
+    // Roomy's own files (history, web view profile, icon cache) change constantly.
+    let watch = live::watch(root, pending.clone(), vec![clean::data_dir()]);
+    if let Some(d) = st.data.write().as_mut() {
+        d.summary.watching = watch.is_some();
+    }
+    *st.live.lock() = Some(LiveRun {
+        stop: stop.clone(),
+        pending: pending.clone(),
+        _watch: watch,
+    });
+    let app = app.clone();
+    let root = root.to_path_buf();
+    let _ = std::thread::Builder::new()
+        .name("roomy-live".into())
+        .spawn(move || {
+            let mut last_usage = Instant::now();
+            while !stop.load(Ordering::Relaxed) {
+                for _ in 0..8 {
+                    std::thread::sleep(Duration::from_millis(250));
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                }
+                let st = app.state::<AppState>();
+                if is_volume && last_usage.elapsed() >= Duration::from_secs(5) {
+                    last_usage = Instant::now();
+                    if let Some(u) = system::disk_usage(&root) {
+                        let changed = {
+                            let mut g = st.data.write();
+                            match g.as_mut() {
+                                Some(d) if d.summary.volume_free != Some(u.free) => {
+                                    d.summary.volume_free = Some(u.free);
+                                    d.summary.volume_total = Some(u.total);
+                                    d.summary.used = Some(u.total.saturating_sub(u.free));
+                                    refresh_totals(d);
+                                    true
+                                }
+                                _ => false,
+                            }
+                        };
+                        if changed {
+                            let _ = app.emit(
+                                "live-event",
+                                LiveEvent::Usage {
+                                    total: u.total,
+                                    free: u.free,
+                                    at: clean::now_ms(),
+                                },
+                            );
                         }
                     }
                 }
-                Err(e) => errors.push(e),
+                if pending.is_empty() || stop.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let (paths, overflow) = pending.take();
+                if let Some((done, stale_changed)) =
+                    apply_changes(&st.data, &pending, paths, overflow)
+                {
+                    let (summary, status) = {
+                        let g = st.data.read();
+                        let Some(d) = g.as_ref() else { continue };
+                        (d.summary.clone(), status_of(d, pending.len()))
+                    };
+                    if !done.is_empty() {
+                        let _ = app.emit(
+                            "live-event",
+                            LiveEvent::Updated {
+                                summary: Box::new(summary),
+                                paths: done
+                                    .iter()
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .collect(),
+                                at: clean::now_ms(),
+                            },
+                        );
+                    }
+                    if stale_changed {
+                        let _ = app.emit("live-event", LiveEvent::Stale { status });
+                    }
+                }
             }
-            touched.push(path);
-        }
-        // Bring the scanned tree in line for everything we touched.
-        let summary = {
-            let mut g = state.data.write();
-            if let Some(d) = g.as_mut() {
-                let items: Vec<(u32, PathBuf)> = touched
-                    .iter()
-                    .filter_map(|p| views::find_by_path(&d.tree, p).map(|id| (id, p.clone())))
-                    .collect();
-                settle(d, &items);
-                refresh_summary(d);
-                Some(d.summary.clone())
-            } else {
-                None
+        });
+}
+
+/// Rescan one folder now (whatever its size) and clear its stale mark.
+#[tauri::command]
+async fn refresh_node(app: AppHandle, id: u32) -> Result<Summary, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let path = {
+            let g = st.data.read();
+            let d = g.as_ref().ok_or("No scan yet.")?;
+            live(&d.tree, id)?;
+            if d.tree.is_pseudo(id) || d.tree.nodes[id as usize].kind != KIND_DIR {
+                return Err("Only folders can be refreshed.".to_string());
             }
+            d.tree.path(id)
         };
-        Ok(CleanReport {
-            freed: freed + bin_freed,
-            shared,
-            cleaned,
-            failed,
-            errors,
-            summary,
-        })
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let fresh = std::fs::symlink_metadata(&path)
+            .ok()
+            .filter(|m| m.is_dir())
+            .map(|_| scan::rescan_dir(&path, name, Arc::new(AtomicBool::new(false))));
+        let (summary, status) = {
+            let mut g = st.data.write();
+            let d = g.as_mut().ok_or("No scan yet.")?;
+            if let Some(id) = views::find_by_path(&d.tree, &path) {
+                match fresh {
+                    Some((raw, dups)) => d.tree.replace_subtree_with_links(id, raw, dups),
+                    None if id != 0 => d.tree.remove(id),
+                    None => {}
+                }
+            }
+            d.stale.retain(|s| !s.starts_with(&path));
+            d.summary.last_updated = clean::now_ms();
+            refresh_totals(d);
+            let pending = st
+                .live
+                .lock()
+                .as_ref()
+                .map(|l| l.pending.len())
+                .unwrap_or(0);
+            (d.summary.clone(), status_of(d, pending))
+        };
+        let _ = app.emit("live-event", LiveEvent::Stale { status });
+        Ok(summary)
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn live_status(state: St) -> Option<LiveStatus> {
+    let pending = state
+        .live
+        .lock()
+        .as_ref()
+        .map(|l| l.pending.len())
+        .unwrap_or(0);
+    state.data.read().as_ref().map(|d| status_of(d, pending))
 }
 
 #[derive(Serialize, Clone)]
@@ -1290,6 +1736,10 @@ pub fn run() {
         cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
         suggestions: Mutex::new(Vec::new()),
         dupes_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
+        live: Mutex::new(None),
+        cleaning: AtomicBool::new(false),
+        clean: Mutex::new(None),
+        clean_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
         guard: safety::Guard::system(),
         pool: Arc::new(scan::scan_pool()),
     };
@@ -1330,7 +1780,15 @@ pub fn run() {
             file_types,
             delete_nodes,
             get_suggestions,
-            clean_suggestions,
+            start_clean,
+            cancel_clean,
+            clean_status,
+            clean_history,
+            clean_history_entry,
+            open_history_folder,
+            agent_prompt,
+            refresh_node,
+            live_status,
             find_duplicates,
             cancel_duplicates,
             get_storage,
@@ -1361,6 +1819,8 @@ mod tests {
             catalog: Arc::new(catalog::Catalog::default()),
             storage: None,
             mft: None,
+            stale: Vec::new(),
+            node_budget: usize::MAX,
         }
     }
 
@@ -1450,5 +1910,90 @@ mod tests {
         assert_eq!(split_gap(100, Some(300), 200), (100, 0, 0));
         assert_eq!(split_gap(250, None, 400), (0, 250, 0));
         assert_eq!(split_gap(0, Some(10), 10), (0, 0, 0));
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    fn scan_tmp(root: &Path) -> RwLock<Option<ScanData>> {
+        let pool = scan::scan_pool();
+        let d = scan_core(
+            &pool,
+            root.to_path_buf(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(scan::Progress::default()),
+        )
+        .expect("scan");
+        RwLock::new(Some(d))
+    }
+
+    fn size_of(data: &RwLock<Option<ScanData>>, p: &Path) -> Option<u64> {
+        let g = data.read();
+        let d = g.as_ref().unwrap();
+        views::find_by_path(&d.tree, p).map(|id| d.tree.nodes[id as usize].size)
+    }
+
+    #[test]
+    fn changes_rescan_only_the_affected_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let (a, b) = (root.join("a"), root.join("b"));
+        std::fs::create_dir_all(a.join("deep")).unwrap();
+        let gone = b.join("inner");
+        std::fs::create_dir_all(&gone).unwrap();
+        std::fs::write(a.join("deep").join("x.bin"), vec![1u8; 4096]).unwrap();
+        std::fs::write(gone.join("y.bin"), vec![1u8; 4096]).unwrap();
+        let data = scan_tmp(&root);
+        let before_a = size_of(&data, &a).unwrap();
+        let gen = data.read().as_ref().unwrap().summary.generation;
+        // A new big file deep in a, and a folder inside b removed. Only
+        // a/deep and b are rescanned (never the scanned root).
+        let new_file = a.join("deep").join("new.bin");
+        std::fs::write(&new_file, vec![1u8; 1 << 20]).unwrap();
+        std::fs::remove_dir_all(&gone).unwrap();
+        let pending = live::Pending::default();
+        let (mut done, _) =
+            apply_changes(&data, &pending, vec![new_file.clone(), gone.clone()], false).unwrap();
+        done.sort();
+        assert_eq!(done, vec![a.join("deep"), b.clone()]);
+        assert!(size_of(&data, &a).unwrap() >= before_a + (1 << 20));
+        assert!(size_of(&data, &gone).is_none());
+        assert!(size_of(&data, &b).is_some());
+        let g = data.read();
+        let d = g.as_ref().unwrap();
+        assert!(d.summary.generation > gen);
+        assert!(d.summary.scanned_bytes >= 1 << 20);
+        assert!(d.stale.is_empty());
+    }
+
+    #[test]
+    fn lost_events_mark_the_scan_stale_until_refreshed() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        let data = scan_tmp(&root);
+        let pending = live::Pending::default();
+        let (_, stale_changed) = apply_changes(&data, &pending, vec![], true).unwrap();
+        assert!(stale_changed);
+        let g = data.read();
+        let d = g.as_ref().unwrap();
+        assert_eq!(d.summary.stale_count, 1);
+        let marks = stale_marks(d);
+        assert!(marks.contains(&0));
+        let st = status_of(d, 0);
+        assert_eq!(st.stale.len(), 1);
+    }
+
+    #[test]
+    fn changes_outside_the_scan_are_ignored() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let inside = root.join("in");
+        std::fs::create_dir_all(&inside).unwrap();
+        let data = scan_tmp(&inside);
+        let pending = live::Pending::default();
+        assert!(apply_changes(&data, &pending, vec![root.join("other.txt")], false).is_none());
     }
 }

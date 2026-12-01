@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, errorText, onScanDone, type AppInfo, type Summary } from "./api";
+import { api, errorText, onLiveEvent, onScanDone, type AppInfo, type Summary } from "./api";
+import { fromStatus, initialLive, liveAfter, summaryAfter, type Live } from "./live";
 import { Home } from "./components/Home";
 import { Results } from "./components/Results";
 import { Scanning } from "./components/Scanning";
@@ -15,7 +16,36 @@ function Main() {
   const [summary, setSummary] = useState<Summary | null>(null);
   // Bumped per scan so result views start fresh (node ids change).
   const [scanKey, setScanKey] = useState(0);
+  const [live, setLive] = useState<Live>(initialLive);
   const toasts = useToasts();
+
+  // Keep the numbers fresh: folder changes, free space and what's out of date.
+  useEffect(() => {
+    const un = onLiveEvent((e) => {
+      setSummary((s) => summaryAfter(s, e));
+      setLive((l) => liveAfter(l, e));
+    });
+    return () => {
+      void un.then((f) => f());
+    };
+  }, []);
+
+  // A new scan (or a restored one) starts with the backend's own view of what's live.
+  useEffect(() => {
+    if (!summary) return;
+    let alive = true;
+    api.liveStatus().then(
+      (st) => {
+        if (alive && st) setLive((l) => fromStatus(l, st));
+      },
+      () => {},
+    );
+    return () => {
+      alive = false;
+    };
+    // Only when the scanned root changes, not on every live update.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scanKey, summary?.rootPath]);
 
   useEffect(() => {
     api.appInfo().then(setInfo, () => {});
@@ -32,6 +62,7 @@ function Main() {
     const un = onScanDone((d) => {
       if (d.ok && d.summary) {
         setSummary(d.summary);
+        setLive(initialLive);
         setScanKey((k) => k + 1);
         setScreen({ kind: "results" });
       } else if (!d.cancelled) {
@@ -70,6 +101,7 @@ function Main() {
         key={scanKey}
         info={info}
         summary={summary}
+        live={live}
         setSummary={setSummary}
         onRescan={() => scan(summary.rootPath)}
         onHome={home}
