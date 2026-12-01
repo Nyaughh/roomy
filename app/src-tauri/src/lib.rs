@@ -72,10 +72,20 @@ struct ScanData {
     catalog: Arc<catalog::Catalog>,
     /// Storage attribution, cached for the tree generation it was built from.
     storage: Option<Arc<storage::Storage>>,
+    /// When `storage` was built. Background (live) changes may reuse it for a
+    /// while instead of re-attributing millions of nodes every few seconds.
+    storage_at: Option<std::time::Instant>,
+    /// Tree generation after the last change the user made (delete, clean,
+    /// refresh). Attribution older than this is never reused.
+    user_generation: u64,
     /// NTFS master file table size, when Windows reports it.
     mft: Option<u64>,
-    /// Folders that changed but were too big to rescan automatically.
-    stale: Vec<PathBuf>,
+    /// New things found inside big folders that aren't counted yet:
+    /// folder -> (entry -> bytes). Shown as stale once they add up.
+    pending: HashMap<PathBuf, HashMap<PathBuf, u64>>,
+    /// Folders with too many uncounted changes to track one by one.
+    overfull: std::collections::HashSet<PathBuf>,
+    live_limits: live::Limits,
     /// Rescans add nodes (replaced ones are only marked deleted, since the UI
     /// holds node ids), so automatic rescans stop once the tree reaches this
     /// size; later changes are marked stale instead. Bounds memory.
@@ -487,8 +497,12 @@ fn scan_core(
         summary,
         catalog,
         storage: None,
+        storage_at: None,
+        user_generation: 0,
         mft,
-        stale: Vec::new(),
+        pending: HashMap::new(),
+        overfull: Default::default(),
+        live_limits: live::Limits::default(),
         node_budget: 0,
     };
     data.node_budget = data.tree.nodes.len() * 2 + 100_000;
@@ -531,7 +545,7 @@ fn get_children(state: St, id: u32, limit: Option<usize>) -> Result<views::Child
     with_data(&state, |d| {
         live(&d.tree, id)?;
         let mut c = views::children(&d.tree, id, limit.unwrap_or(5000));
-        if !d.stale.is_empty() {
+        if !d.pending.is_empty() || !d.overfull.is_empty() {
             let marks = stale_marks(d);
             c.parent.stale = marks.contains(&c.parent.id);
             for n in &mut c.items {
@@ -582,7 +596,8 @@ fn get_node(state: St, id: u32) -> Result<NodeDetails, String> {
             state.guard.check(&path).err()
         };
         let mut node = views::info(&d.tree, id);
-        node.stale = !d.stale.is_empty() && stale_marks(d).contains(&id);
+        node.stale =
+            (!d.pending.is_empty() || !d.overfull.is_empty()) && stale_marks(d).contains(&id);
         Ok(NodeDetails {
             node,
             path: if pseudo {
@@ -651,14 +666,16 @@ fn scanned_total(d: &ScanData) -> u64 {
 /// accounted for: removing one name of a file whose data is still reachable
 /// through another name frees nothing.
 fn settle(d: &mut ScanData, items: &[(u32, PathBuf)]) -> Vec<u64> {
-    items
+    let freed = items
         .iter()
         .map(|(id, p)| {
             let before = scanned_total(d);
             sync_path(d, *id, p);
             before.saturating_sub(scanned_total(d))
         })
-        .collect()
+        .collect();
+    d.user_generation = d.tree.generation;
+    freed
 }
 
 fn refresh_summary(d: &mut ScanData) {
@@ -960,6 +977,22 @@ fn open_history_folder(app: AppHandle) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Where roomy-cli is and whether a new terminal finds it.
+#[tauri::command]
+fn cli_status() -> cli::CliStatus {
+    cli::status()
+}
+
+/// Write ~/.agents/skills/roomy/SKILL.md (same text as `roomy-cli skill install`).
+#[tauri::command]
+fn install_skill() -> Result<String, String> {
+    // Never write into the user's folders while elevated (see history).
+    if system::is_elevated() {
+        return Err("Roomy is running as administrator; install the skill from a normal Roomy or with `roomy-cli skill install`.".into());
+    }
+    cli::install_skill(None).map(|p| p.to_string_lossy().into_owned())
+}
+
 /// The agent prompt (also used for the skill and the site): one source.
 #[tauri::command]
 fn agent_prompt() -> &'static str {
@@ -985,6 +1018,8 @@ impl Drop for LiveRun {
 struct StalePath {
     id: u32,
     path: String,
+    /// Bytes not yet counted (new files and folders found inside).
+    delta: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1009,6 +1044,14 @@ enum LiveEvent {
     },
     #[serde(rename_all = "camelCase")]
     Stale { status: LiveStatus },
+    /// A folder refresh in progress (files and bytes counted so far).
+    #[serde(rename_all = "camelCase")]
+    Refresh {
+        id: u32,
+        files: u64,
+        bytes: u64,
+        done: bool,
+    },
 }
 
 /// Totals after the tree changed, without touching the disk again.
@@ -1024,21 +1067,95 @@ fn refresh_totals(d: &mut ScanData) {
     d.summary.scanned_logical = d.tree.nodes[0].logical.saturating_sub(gap_now);
     d.summary.files = d.tree.nodes[0].files as u64;
     d.summary.generation = d.tree.generation;
-    d.summary.stale_count = d.stale.len();
+    d.summary.stale_count = stale_folders(d).len();
+}
+
+/// Folders worth showing as out of date, with their uncounted bytes.
+/// Never because something merely changed: only a meaningful size change, or
+/// a change in the user's own places (see `live::Limits::show`). System areas
+/// (Windows, ProgramData, AppData) are never shown; they're recounted quietly.
+/// Changes too small on their own are rolled up to the scanned root's
+/// top-level folders, so many small ones in the user's places still add up.
+fn stale_folders(d: &ScanData) -> Vec<(PathBuf, u64)> {
+    let root = PathBuf::from(&d.summary.root_path);
+    let limits = d.live_limits;
+    let mut out: Vec<(PathBuf, u64)> = Vec::new();
+    let mut rolled: HashMap<PathBuf, u64> = HashMap::new();
+    let folders = d
+        .pending
+        .keys()
+        .chain(d.overfull.iter().filter(|f| !d.pending.contains_key(*f)));
+    for folder in folders {
+        let Some(id) = views::find_by_path(&d.tree, folder) else {
+            continue;
+        };
+        let area = live::area(folder);
+        if area == live::Area::System {
+            continue;
+        }
+        let delta: u64 = d.pending.get(folder).map(|e| e.values().sum()).unwrap_or(0);
+        let size = d.tree.nodes[id as usize].size;
+        let overfull = d.overfull.contains(folder)
+            && limits.meaningful(delta.max(limits.meaningful_floor), size);
+        if overfull || limits.show(area, delta, size) {
+            out.push((folder.clone(), delta));
+        } else if delta > 0 {
+            let top = folder
+                .strip_prefix(&root)
+                .ok()
+                .and_then(|rest| rest.components().next())
+                .map(|c| root.join(c))
+                .unwrap_or_else(|| root.clone());
+            *rolled.entry(top).or_default() += delta;
+        }
+    }
+    for (top, delta) in rolled {
+        if out.iter().any(|(f, _)| f.starts_with(&top)) {
+            continue;
+        }
+        if let Some(id) = views::find_by_path(&d.tree, &top) {
+            let area = live::area(&top);
+            if limits.show(area, delta, d.tree.nodes[id as usize].size) {
+                out.push((top, delta));
+            }
+        }
+    }
+    // A folder inside another listed one adds nothing new.
+    let keep = live::outermost(out.iter().map(|(f, _)| f.clone()).collect());
+    out.retain(|(f, _)| keep.contains(f));
+    out.sort_by_key(|f| std::cmp::Reverse(f.1));
+    out
+}
+
+/// System-area folders whose uncounted bytes are meaningful: never shown,
+/// but recounted in the background when things are quiet.
+fn quiet_folders(d: &ScanData) -> Vec<PathBuf> {
+    d.pending
+        .iter()
+        .filter(|(f, _)| live::area(f) == live::Area::System)
+        .filter_map(|(f, entries)| {
+            let id = views::find_by_path(&d.tree, f)?;
+            let delta: u64 = entries.values().sum();
+            (d.live_limits
+                .meaningful(delta, d.tree.nodes[id as usize].size)
+                || d.overfull.contains(f))
+            .then(|| f.clone())
+        })
+        .collect()
 }
 
 fn status_of(d: &ScanData, pending: usize) -> LiveStatus {
     LiveStatus {
         watching: d.summary.watching,
         last_updated: d.summary.last_updated,
-        stale: d
-            .stale
-            .iter()
+        stale: stale_folders(d)
+            .into_iter()
             .take(50)
-            .filter_map(|p| {
-                views::find_by_path(&d.tree, p).map(|id| StalePath {
+            .filter_map(|(p, delta)| {
+                views::find_by_path(&d.tree, &p).map(|id| StalePath {
                     id,
                     path: p.to_string_lossy().into_owned(),
+                    delta,
                 })
             })
             .collect(),
@@ -1049,80 +1166,162 @@ fn status_of(d: &ScanData, pending: usize) -> LiveStatus {
 /// Node ids that are stale or contain something stale.
 fn stale_marks(d: &ScanData) -> std::collections::HashSet<u32> {
     let mut marks = std::collections::HashSet::new();
-    for p in &d.stale {
-        if let Some(id) = views::find_by_path(&d.tree, p) {
+    for (p, _) in stale_folders(d) {
+        if let Some(id) = views::find_by_path(&d.tree, &p) {
             marks.extend(d.tree.ancestry(id));
         }
     }
     marks
 }
 
-/// The scanned folder to rescan for a changed path: its parent folder (the
-/// one whose listing changed), or the nearest scanned folder above it.
-fn folder_for(d: &ScanData, changed: &Path) -> Option<(u32, PathBuf)> {
-    let root = PathBuf::from(&d.summary.root_path);
+/// Forget uncounted changes at or under `path` (it was just counted again).
+fn clear_pending_under(d: &mut ScanData, path: &Path) {
+    d.pending.retain(|f, _| !f.starts_with(path));
+    d.overfull.retain(|f| !f.starts_with(path));
+    for entries in d.pending.values_mut() {
+        entries.retain(|e, _| !e.starts_with(path));
+    }
+}
+
+/// What to do about one changed path, decided under a read lock.
+enum Plan {
+    /// A file Roomy already counts: update its size, or drop it if gone.
+    Leaf { path: PathBuf },
+    /// A small folder: rescan it (off-lock).
+    Rescan { folder: PathBuf },
+    /// Something new inside a big folder: measure it and keep it as uncounted.
+    Note { folder: PathBuf, entry: PathBuf },
+    /// A folder Roomy counts is gone.
+    Gone { path: PathBuf },
+}
+
+fn plan_for(d: &ScanData, root: &Path, changed: &Path) -> Option<Plan> {
+    if !changed.starts_with(root) {
+        return None;
+    }
+    let churn = live::is_churn(changed);
+    if let Some(id) = views::find_by_path(&d.tree, changed) {
+        let n = &d.tree.nodes[id as usize];
+        if d.tree.is_pseudo(id) {
+            return None;
+        }
+        let exists = std::fs::symlink_metadata(changed).is_ok();
+        return match n.kind {
+            KIND_FILE if n.flags & FLAG_HARDLINK == 0 => Some(Plan::Leaf {
+                path: changed.to_path_buf(),
+            }),
+            // Hard-linked files are shared: recount their folder if it's small.
+            KIND_FILE => changed.parent().and_then(|p| {
+                let pid = views::find_by_path(&d.tree, p)?;
+                (!churn && d.tree.nodes[pid as usize].files <= d.live_limits.auto_rescan_files)
+                    .then(|| Plan::Rescan {
+                        folder: p.to_path_buf(),
+                    })
+            }),
+            KIND_DIR if !exists && id != 0 => Some(Plan::Gone {
+                path: changed.to_path_buf(),
+            }),
+            // A folder's own entry changed (renamed, attributes): its contents
+            // report their own changes.
+            _ => None,
+        };
+    }
+    if churn {
+        // Constant system churn: only exact updates of files already counted.
+        return None;
+    }
+    // Something Roomy doesn't count yet: find the nearest counted folder.
     let mut cur = changed.parent()?;
-    loop {
-        if !cur.starts_with(&root) {
+    let (folder_id, folder) = loop {
+        if !cur.starts_with(root) {
             return None;
         }
         if let Some(id) = views::find_by_path(&d.tree, cur) {
-            let n = &d.tree.nodes[id as usize];
-            if n.kind == KIND_DIR && !d.tree.is_pseudo(id) {
-                return Some((id, cur.to_path_buf()));
-            }
+            break (id, cur.to_path_buf());
         }
         cur = cur.parent()?;
+    };
+    let n = &d.tree.nodes[folder_id as usize];
+    if n.kind != KIND_DIR || d.tree.is_pseudo(folder_id) {
+        return None;
     }
+    let entry = changed
+        .strip_prefix(&folder)
+        .ok()?
+        .components()
+        .next()
+        .map(|c| folder.join(c))?;
+    let small = n.files <= d.live_limits.auto_rescan_files
+        && !(folder_id == 0 && d.summary.is_volume)
+        && d.tree.nodes.len() <= d.node_budget;
+    Some(if small {
+        Plan::Rescan { folder }
+    } else {
+        Plan::Note { folder, entry }
+    })
 }
 
 /// A folder and its fresh listing (None: it's gone).
 type Rescanned = (PathBuf, Option<(RawDir, std::collections::HashSet<u64>)>);
 
-/// Bring the tree in line with the changed paths: small folders are rescanned
-/// (off-lock), big ones and the scanned root are marked stale. Returns the
-/// folders refreshed and whether the stale set changed, or None if nothing did.
+/// Bring the tree in line with the changed paths. Files Roomy counts are
+/// updated exactly, small folders are rescanned (off-lock), and new things
+/// in big folders are measured and kept as "uncounted" until they add up to
+/// something noticeable. Returns the folders whose numbers changed and
+/// whether the stale list changed, or None if nothing happened.
 fn apply_changes(
     data: &RwLock<Option<ScanData>>,
     pending: &live::Pending,
     changed: Vec<PathBuf>,
-    overflow: bool,
+    _overflow: bool,
 ) -> Option<(Vec<PathBuf>, bool)> {
-    let (rescan, mut new_stale) = {
+    let (plans, stale_before) = {
         let g = data.read();
         let d = g.as_ref()?;
-        let folders = live::outermost(
-            changed
-                .iter()
-                .filter_map(|p| folder_for(d, p).map(|(_, f)| f))
-                .collect(),
-        );
-        let mut rescan = Vec::new();
-        let mut stale = Vec::new();
-        for f in folders {
-            let Some(id) = views::find_by_path(&d.tree, &f) else {
-                continue;
-            };
-            let too_big = d.tree.nodes[id as usize].files > live::AUTO_RESCAN_MAX_FILES
-                || d.tree.nodes.len() > d.node_budget;
-            if (id == 0 && d.summary.is_volume) || too_big {
-                stale.push(f);
-            } else if rescan.len() < live::MAX_RESCANS_PER_CYCLE {
-                rescan.push(f);
-            } else {
-                // Over budget: wait for the next cycle.
-                pending.add([f.join(".")]);
-            }
-        }
-        if overflow {
-            stale.push(PathBuf::from(&d.summary.root_path));
-        }
-        (rescan, stale)
+        let root = PathBuf::from(&d.summary.root_path);
+        let plans: Vec<Plan> = changed
+            .iter()
+            .filter_map(|p| plan_for(d, &root, p))
+            .collect();
+        (plans, stale_folders(d))
     };
-    if rescan.is_empty() && new_stale.is_empty() {
+    if plans.is_empty() {
         return None;
     }
-    // Rescan without holding the lock.
+    let mut rescan: Vec<PathBuf> = Vec::new();
+    let mut leaves: Vec<(PathBuf, Option<(u64, u64)>)> = Vec::new();
+    let mut gone: Vec<PathBuf> = Vec::new();
+    let mut notes: Vec<(PathBuf, PathBuf, Option<u64>)> = Vec::new();
+    for plan in plans {
+        match plan {
+            Plan::Rescan { folder } => rescan.push(folder),
+            Plan::Gone { path } => gone.push(path),
+            // Measured off-lock below.
+            Plan::Leaf { path } => leaves.push((path, None)),
+            Plan::Note { folder, entry } => notes.push((folder, entry, None)),
+        }
+    }
+    let mut rescan = live::outermost(rescan);
+    if rescan.len() > live::MAX_RESCANS_PER_CYCLE {
+        for f in rescan.split_off(live::MAX_RESCANS_PER_CYCLE) {
+            pending.add([f.join(".")]);
+        }
+    }
+    // Everything below touches the disk without holding the lock.
+    for (path, size) in &mut leaves {
+        if let Ok(md) = std::fs::symlink_metadata(&*path) {
+            if md.is_file() {
+                *size = Some((scan::platform::file_alloc_size(path, &md), md.len()));
+            }
+        }
+    }
+    notes.sort_by(|a, b| a.1.cmp(&b.1));
+    notes.dedup_by(|a, b| a.1 == b.1);
+    for (_, entry, size) in &mut notes {
+        if std::fs::symlink_metadata(&*entry).is_ok() {
+            *size = Some(scan::measure(entry, Arc::new(AtomicBool::new(false))).0);
+        }
+    }
     let fresh: Vec<Rescanned> = rescan
         .into_iter()
         .map(|f| {
@@ -1139,9 +1338,10 @@ fn apply_changes(
             (f, scanned)
         })
         .collect();
+
     let mut g = data.write();
     let d = g.as_mut()?;
-    let mut done = Vec::new();
+    let mut done: Vec<PathBuf> = Vec::new();
     for (f, scanned) in fresh {
         let Some(id) = views::find_by_path(&d.tree, &f) else {
             continue;
@@ -1151,20 +1351,127 @@ fn apply_changes(
             None if id != 0 => d.tree.remove(id),
             None => continue,
         }
-        d.stale.retain(|s| !s.starts_with(&f));
+        clear_pending_under(d, &f);
         done.push(f);
     }
-    new_stale.retain(|s| !d.stale.contains(s));
-    let stale_changed = !new_stale.is_empty() || !done.is_empty();
-    d.stale.extend(new_stale);
-    d.stale = live::outermost(std::mem::take(&mut d.stale));
-    d.summary.last_updated = clean::now_ms();
+    for (path, size) in leaves {
+        let Some(id) = views::find_by_path(&d.tree, &path) else {
+            continue;
+        };
+        if d.tree.nodes[id as usize].kind != KIND_FILE {
+            continue;
+        }
+        let before = d.tree.generation;
+        match size {
+            Some((alloc, logical)) => d.tree.set_leaf_size(id, alloc, logical),
+            None => d.tree.remove(id),
+        }
+        if d.tree.generation != before {
+            if let Some(p) = path.parent() {
+                done.push(p.to_path_buf());
+            }
+        }
+    }
+    for path in gone {
+        if let Some(id) = views::find_by_path(&d.tree, &path) {
+            if id != 0 {
+                d.tree.remove(id);
+                clear_pending_under(d, &path);
+                if let Some(p) = path.parent() {
+                    done.push(p.to_path_buf());
+                }
+            }
+        }
+    }
+    for (folder, entry, size) in notes {
+        let entries = d.pending.entry(folder.clone()).or_default();
+        match size {
+            Some(s) => {
+                if entries.len() >= live::MAX_UNCOUNTED_PER_FOLDER && !entries.contains_key(&entry)
+                {
+                    // Too much going on to keep track of: just say it changed.
+                    d.overfull.insert(folder.clone());
+                } else {
+                    entries.insert(entry, s);
+                }
+            }
+            None => {
+                entries.remove(&entry);
+            }
+        }
+        if entries.is_empty() {
+            d.pending.remove(&folder);
+        }
+    }
+    done.sort();
+    done.dedup();
+    if !done.is_empty() {
+        d.summary.last_updated = clean::now_ms();
+    }
     refresh_totals(d);
-    Some((done, stale_changed))
+    let stale_changed = stale_folders(d) != stale_before;
+    (!done.is_empty() || stale_changed).then_some((done, stale_changed))
 }
 
-/// Follow changes for the current scan until stopped: debounced folder
-/// rescans every 2 s, free space every 5 s.
+/// Count `path` (a folder) again, reporting progress, then put the result
+/// into the tree and forget its uncounted changes. `threads` limits the work
+/// (1 for quiet background refreshes).
+fn recount(
+    data: &RwLock<Option<ScanData>>,
+    path: &Path,
+    threads: usize,
+    on_progress: &(dyn Fn(u64, u64) + Sync),
+) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let fresh = if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        let progress = Arc::new(scan::Progress::default());
+        let ctx = scan::ScanCtx::new(path, Arc::new(AtomicBool::new(false)), progress.clone());
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads.max(1))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let done = AtomicBool::new(false);
+        let mut raw = std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    on_progress(
+                        progress.files.load(Ordering::Relaxed),
+                        progress.bytes.load(Ordering::Relaxed),
+                    );
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            });
+            let raw = pool.install(|| scan::scan_dir(&ctx, path));
+            done.store(true, Ordering::Relaxed);
+            raw
+        });
+        raw.name = name;
+        let dups = std::mem::take(&mut *ctx.dup_keys.lock());
+        Some((raw, dups))
+    } else {
+        None
+    };
+    let mut g = data.write();
+    let d = g.as_mut().ok_or("No scan yet.")?;
+    if let Some(id) = views::find_by_path(&d.tree, path) {
+        match fresh {
+            Some((raw, dups)) => d.tree.replace_subtree_with_links(id, raw, dups),
+            None if id != 0 => d.tree.remove(id),
+            None => {}
+        }
+    }
+    clear_pending_under(d, path);
+    d.summary.last_updated = clean::now_ms();
+    refresh_totals(d);
+    Ok(())
+}
+
+/// Follow changes for the current scan until stopped: debounced updates
+/// every 2 s, free space every 5 s, and when things are quiet, one stale
+/// folder at a time is counted again in the background on a single thread.
 fn start_live(app: &AppHandle, root: &Path, is_volume: bool) {
     let st = app.state::<AppState>();
     let stop: live::Stop = Arc::new(AtomicBool::new(false));
@@ -1185,6 +1492,13 @@ fn start_live(app: &AppHandle, root: &Path, is_volume: bool) {
         .name("roomy-live".into())
         .spawn(move || {
             let mut last_usage = Instant::now();
+            let mut last_change = Instant::now();
+            // What the UI was last told, so tiny changes don't wake it up.
+            let mut told_free: Option<u64> = None;
+            let mut told_free_at = Instant::now();
+            let mut told_bytes: Option<u64> = None;
+            let mut told_at = Instant::now();
+            let mut untold: Vec<PathBuf> = Vec::new();
             while !stop.load(Ordering::Relaxed) {
                 for _ in 0..8 {
                     std::thread::sleep(Duration::from_millis(250));
@@ -1193,10 +1507,16 @@ fn start_live(app: &AppHandle, root: &Path, is_volume: bool) {
                     }
                 }
                 let st = app.state::<AppState>();
-                if is_volume && last_usage.elapsed() >= Duration::from_secs(5) {
+                if is_volume && last_usage.elapsed() >= live::USAGE_POLL {
                     last_usage = Instant::now();
                     if let Some(u) = system::disk_usage(&root) {
-                        let changed = {
+                        let moved = told_free.map(|f| f.abs_diff(u.free)).unwrap_or(u64::MAX);
+                        let worth = live::worth_telling(
+                            moved,
+                            told_free_at.elapsed(),
+                            live::USAGE_TELL_EVERY,
+                        );
+                        let changed = worth && {
                             let mut g = st.data.write();
                             match g.as_mut() {
                                 Some(d) if d.summary.volume_free != Some(u.free) => {
@@ -1210,6 +1530,8 @@ fn start_live(app: &AppHandle, root: &Path, is_volume: bool) {
                             }
                         };
                         if changed {
+                            told_free = Some(u.free);
+                            told_free_at = Instant::now();
                             let _ = app.emit(
                                 "live-event",
                                 LiveEvent::Usage {
@@ -1221,24 +1543,75 @@ fn start_live(app: &AppHandle, root: &Path, is_volume: bool) {
                         }
                     }
                 }
-                if pending.is_empty() || stop.load(Ordering::Relaxed) {
-                    continue;
+                if stop.load(Ordering::Relaxed) {
+                    return;
                 }
-                let (paths, overflow) = pending.take();
-                if let Some((done, stale_changed)) =
-                    apply_changes(&st.data, &pending, paths, overflow)
+                let mut result = None;
+                if !pending.is_empty() {
+                    let (paths, overflow) = pending.take();
+                    result = apply_changes(&st.data, &pending, paths, overflow);
+                    if result.as_ref().is_some_and(|(done, _)| !done.is_empty()) {
+                        last_change = Instant::now();
+                    }
+                } else if last_change.elapsed() >= live::IDLE_REFRESH_AFTER
+                    && !st.cleaning.load(Ordering::Relaxed)
                 {
+                    // Quiet: recount the smallest stale folder, gently.
+                    let target = {
+                        let g = st.data.read();
+                        g.as_ref().and_then(|d| {
+                            stale_folders(d)
+                                .into_iter()
+                                .map(|(p, _)| p)
+                                .chain(quiet_folders(d))
+                                .filter_map(|p| {
+                                    let id = views::find_by_path(&d.tree, &p)?;
+                                    let files = d.tree.nodes[id as usize].files;
+                                    (files <= live::IDLE_REFRESH_MAX_FILES).then_some((files, p))
+                                })
+                                .min()
+                                .map(|(_, p)| p)
+                        })
+                    };
+                    last_change = Instant::now();
+                    if let Some(p) = target {
+                        if recount(&st.data, &p, 1, &|_, _| {}).is_ok() {
+                            result = Some((vec![p], true));
+                        }
+                    }
+                }
+                let stale_changed = match result {
+                    Some((done, stale_changed)) => {
+                        for p in done {
+                            if untold.len() < 50 && !untold.contains(&p) {
+                                untold.push(p);
+                            }
+                        }
+                        stale_changed
+                    }
+                    None => false,
+                };
+                // Tell the UI only when the numbers it shows really moved:
+                // at once for big changes, otherwise at most every 30 s.
+                if !untold.is_empty() || stale_changed {
                     let (summary, status) = {
                         let g = st.data.read();
                         let Some(d) = g.as_ref() else { continue };
                         (d.summary.clone(), status_of(d, pending.len()))
                     };
-                    if !done.is_empty() {
+                    let moved = told_bytes
+                        .map(|b| b.abs_diff(summary.scanned_bytes))
+                        .unwrap_or(u64::MAX);
+                    if !untold.is_empty()
+                        && live::worth_telling(moved, told_at.elapsed(), live::UPDATE_TELL_EVERY)
+                    {
+                        told_bytes = Some(summary.scanned_bytes);
+                        told_at = Instant::now();
                         let _ = app.emit(
                             "live-event",
                             LiveEvent::Updated {
                                 summary: Box::new(summary),
-                                paths: done
+                                paths: std::mem::take(&mut untold)
                                     .iter()
                                     .map(|p| p.to_string_lossy().into_owned())
                                     .collect(),
@@ -1254,7 +1627,8 @@ fn start_live(app: &AppHandle, root: &Path, is_volume: bool) {
         });
 }
 
-/// Rescan one folder now (whatever its size) and clear its stale mark.
+/// Count one folder again now (whatever its size), with progress as
+/// `live-event` "refresh" events, and clear its uncounted changes.
 #[tauri::command]
 async fn refresh_node(app: AppHandle, id: u32) -> Result<Summary, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -1268,27 +1642,36 @@ async fn refresh_node(app: AppHandle, id: u32) -> Result<Summary, String> {
             }
             d.tree.path(id)
         };
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.to_string_lossy().into_owned());
-        let fresh = std::fs::symlink_metadata(&path)
-            .ok()
-            .filter(|m| m.is_dir())
-            .map(|_| scan::rescan_dir(&path, name, Arc::new(AtomicBool::new(false))));
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8);
+        let emit_app = app.clone();
+        recount(&st.data, &path, threads, &|files, bytes| {
+            let _ = emit_app.emit(
+                "live-event",
+                LiveEvent::Refresh {
+                    id,
+                    files,
+                    bytes,
+                    done: false,
+                },
+            );
+        })?;
+        let _ = app.emit(
+            "live-event",
+            LiveEvent::Refresh {
+                id,
+                files: 0,
+                bytes: 0,
+                done: true,
+            },
+        );
         let (summary, status) = {
             let mut g = st.data.write();
             let d = g.as_mut().ok_or("No scan yet.")?;
-            if let Some(id) = views::find_by_path(&d.tree, &path) {
-                match fresh {
-                    Some((raw, dups)) => d.tree.replace_subtree_with_links(id, raw, dups),
-                    None if id != 0 => d.tree.remove(id),
-                    None => {}
-                }
-            }
-            d.stale.retain(|s| !s.starts_with(&path));
-            d.summary.last_updated = clean::now_ms();
-            refresh_totals(d);
+            // The user asked for this: the Storage view shows it at once.
+            d.user_generation = d.tree.generation;
             let pending = st
                 .live
                 .lock()
@@ -1442,8 +1825,11 @@ struct StorageView {
 
 /// Build (or reuse) the storage attribution for the current tree.
 fn storage_for(d: &mut ScanData) -> Arc<storage::Storage> {
-    if let Some(s) = &d.storage {
-        if s.generation == d.tree.generation {
+    if let (Some(s), Some(at)) = (&d.storage, d.storage_at) {
+        let only_live_since = s.generation >= d.user_generation;
+        if s.generation == d.tree.generation
+            || (only_live_since && at.elapsed() < live::STORAGE_REUSE)
+        {
             return s.clone();
         }
     }
@@ -1454,6 +1840,7 @@ fn storage_for(d: &mut ScanData) -> Arc<storage::Storage> {
         d.summary.is_volume,
     ));
     d.storage = Some(s.clone());
+    d.storage_at = Some(std::time::Instant::now());
     s
 }
 
@@ -1787,6 +2174,8 @@ pub fn run() {
             clean_history_entry,
             open_history_folder,
             agent_prompt,
+            cli_status,
+            install_skill,
             refresh_node,
             live_status,
             find_duplicates,
@@ -1818,8 +2207,12 @@ mod tests {
             summary: Summary::default(),
             catalog: Arc::new(catalog::Catalog::default()),
             storage: None,
+            storage_at: None,
+            user_generation: 0,
             mft: None,
-            stale: Vec::new(),
+            pending: HashMap::new(),
+            overfull: Default::default(),
+            live_limits: live::Limits::default(),
             node_budget: usize::MAX,
         }
     }
@@ -1879,6 +2272,28 @@ mod tests {
     }
 
     #[test]
+    fn storage_is_reused_after_background_changes_but_not_after_the_users() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("a")).unwrap();
+        std::fs::write(root.join("a/x.bin"), vec![1u8; 1000]).unwrap();
+        let mut d = scan_data(&root);
+        let first = storage_for(&mut d);
+        // A live update changes the tree: the attribution is reused for now.
+        let a = d.tree.child_by_name(0, "a").unwrap();
+        std::fs::write(root.join("a/y.bin"), vec![1u8; 1000]).unwrap();
+        sync_path(&mut d, a, &root.join("a"));
+        assert_ne!(d.tree.generation, first.generation);
+        assert!(Arc::ptr_eq(&first, &storage_for(&mut d)));
+        // A delete or clean by the user rebuilds it straight away.
+        let a = d.tree.child_by_name(0, "a").unwrap();
+        settle(&mut d, &[(a, root.join("a"))]);
+        let after = storage_for(&mut d);
+        assert!(!Arc::ptr_eq(&first, &after));
+        assert_eq!(after.generation, d.tree.generation);
+    }
+
+    #[test]
     fn delete_reports_physical_space_even_when_the_other_link_is_outside_the_scan() {
         // Scan only `proj`; its node_modules file is hard-linked to a store
         // outside the scan (like pnpm). Removing it frees nothing.
@@ -1917,16 +2332,34 @@ mod tests {
 mod live_tests {
     use super::*;
 
-    fn scan_tmp(root: &Path) -> RwLock<Option<ScanData>> {
+    /// Not under %TEMP%: that's a churn path, ignored on purpose.
+    fn sandbox() -> tempfile::TempDir {
+        std::fs::create_dir_all("target/live-tests").unwrap();
+        tempfile::tempdir_in("target/live-tests").unwrap()
+    }
+
+    fn scan_tmp(root: &Path, limits: live::Limits) -> RwLock<Option<ScanData>> {
         let pool = scan::scan_pool();
-        let d = scan_core(
+        let mut d = scan_core(
             &pool,
             root.to_path_buf(),
             Arc::new(AtomicBool::new(false)),
             Arc::new(scan::Progress::default()),
         )
         .expect("scan");
+        d.live_limits = limits;
         RwLock::new(Some(d))
+    }
+
+    /// Folders with more than 2 files count as "big". The sandbox is under
+    /// the user's home, so 1 MiB is worth showing; 4 MiB is meaningful anywhere.
+    fn small_limits() -> live::Limits {
+        live::Limits {
+            auto_rescan_files: 2,
+            meaningful_bytes: 4 << 20,
+            meaningful_floor: 2 << 20,
+            visible_bytes: 1 << 20,
+        }
     }
 
     fn size_of(data: &RwLock<Option<ScanData>>, p: &Path) -> Option<u64> {
@@ -1935,64 +2368,229 @@ mod live_tests {
         views::find_by_path(&d.tree, p).map(|id| d.tree.nodes[id as usize].size)
     }
 
-    #[test]
-    fn changes_rescan_only_the_affected_folder() {
-        let t = tempfile::tempdir().unwrap();
-        let root = t.path().canonicalize().unwrap();
-        let (a, b) = (root.join("a"), root.join("b"));
-        std::fs::create_dir_all(a.join("deep")).unwrap();
-        let gone = b.join("inner");
-        std::fs::create_dir_all(&gone).unwrap();
-        std::fs::write(a.join("deep").join("x.bin"), vec![1u8; 4096]).unwrap();
-        std::fs::write(gone.join("y.bin"), vec![1u8; 4096]).unwrap();
-        let data = scan_tmp(&root);
-        let before_a = size_of(&data, &a).unwrap();
-        let gen = data.read().as_ref().unwrap().summary.generation;
-        // A new big file deep in a, and a folder inside b removed. Only
-        // a/deep and b are rescanned (never the scanned root).
-        let new_file = a.join("deep").join("new.bin");
-        std::fs::write(&new_file, vec![1u8; 1 << 20]).unwrap();
-        std::fs::remove_dir_all(&gone).unwrap();
-        let pending = live::Pending::default();
-        let (mut done, _) =
-            apply_changes(&data, &pending, vec![new_file.clone(), gone.clone()], false).unwrap();
-        done.sort();
-        assert_eq!(done, vec![a.join("deep"), b.clone()]);
-        assert!(size_of(&data, &a).unwrap() >= before_a + (1 << 20));
-        assert!(size_of(&data, &gone).is_none());
-        assert!(size_of(&data, &b).is_some());
-        let g = data.read();
-        let d = g.as_ref().unwrap();
-        assert!(d.summary.generation > gen);
-        assert!(d.summary.scanned_bytes >= 1 << 20);
-        assert!(d.stale.is_empty());
+    fn stale(data: &RwLock<Option<ScanData>>) -> Vec<(PathBuf, u64)> {
+        stale_folders(data.read().as_ref().unwrap())
+    }
+
+    fn write(p: &Path, n: usize) {
+        std::fs::write(p, vec![1u8; n]).unwrap();
+    }
+
+    fn big_folder(root: &Path) -> PathBuf {
+        big_folder_at(&root.join("big"))
+    }
+
+    fn big_folder_at(big: &Path) -> PathBuf {
+        let big = big.to_path_buf();
+        std::fs::create_dir_all(&big).unwrap();
+        for i in 0..4 {
+            write(&big.join(format!("f{i}.bin")), 4096);
+        }
+        big
     }
 
     #[test]
-    fn lost_events_mark_the_scan_stale_until_refreshed() {
-        let t = tempfile::tempdir().unwrap();
+    fn small_folders_are_rescanned() {
+        let t = sandbox();
         let root = t.path().canonicalize().unwrap();
-        std::fs::create_dir_all(root.join("a")).unwrap();
-        let data = scan_tmp(&root);
+        let (a, b) = (root.join("a"), root.join("b"));
+        let gone = b.join("inner");
+        std::fs::create_dir_all(a.join("deep")).unwrap();
+        std::fs::create_dir_all(&gone).unwrap();
+        write(&gone.join("y.bin"), 4096);
+        let data = scan_tmp(&root, live::Limits::default());
+        let before_a = size_of(&data, &a).unwrap();
+        let new_file = a.join("deep").join("new.bin");
+        write(&new_file, 1 << 20);
+        std::fs::remove_dir_all(&gone).unwrap();
         let pending = live::Pending::default();
-        let (_, stale_changed) = apply_changes(&data, &pending, vec![], true).unwrap();
-        assert!(stale_changed);
+        let (mut done, _) =
+            apply_changes(&data, &pending, vec![new_file, gone.clone()], false).unwrap();
+        done.sort();
+        assert!(
+            done.contains(&a.join("deep")) && done.contains(&b),
+            "{done:?}"
+        );
+        assert!(size_of(&data, &a).unwrap() >= before_a + (1 << 20));
+        assert!(size_of(&data, &gone).is_none());
+        assert!(stale(&data).is_empty());
+    }
+
+    #[test]
+    fn a_counted_file_in_a_big_folder_is_updated_exactly() {
+        let t = sandbox();
+        let root = t.path().canonicalize().unwrap();
+        let big = big_folder(&root);
+        let data = scan_tmp(&root, small_limits());
+        let before = size_of(&data, &big).unwrap();
+        // Grows by 8 MiB, then another file is deleted: no rescan, no stale.
+        write(&big.join("f0.bin"), 8 << 20);
+        std::fs::remove_file(big.join("f1.bin")).unwrap();
+        let pending = live::Pending::default();
+        apply_changes(
+            &data,
+            &pending,
+            vec![big.join("f0.bin"), big.join("f1.bin")],
+            false,
+        )
+        .unwrap();
+        let after = size_of(&data, &big).unwrap();
+        assert!(after >= before + (8 << 20) - 8192, "{before} -> {after}");
+        assert!(size_of(&data, &big.join("f1.bin")).is_none());
+        assert!(stale(&data).is_empty());
+    }
+
+    #[test]
+    fn new_things_in_a_big_folder_go_stale_only_when_worth_showing() {
+        let t = sandbox();
+        let root = t.path().canonicalize().unwrap();
+        let big = big_folder(&root);
+        let data = scan_tmp(&root, small_limits());
+        let pending = live::Pending::default();
+        // A small new file: tracked, not shown.
+        let small = big.join("note.txt");
+        write(&small, 10_000);
+        apply_changes(&data, &pending, vec![small.clone()], false);
+        assert!(stale(&data).is_empty());
+        // A new folder with 6 MiB in it: noticeable.
+        let dir = big.join("download");
+        std::fs::create_dir_all(&dir).unwrap();
+        write(&dir.join("part1.bin"), 3 << 20);
+        write(&dir.join("part2.bin"), 3 << 20);
+        let (_, changed) = apply_changes(
+            &data,
+            &pending,
+            vec![dir.join("part1.bin"), dir.join("part2.bin"), dir.clone()],
+            false,
+        )
+        .unwrap();
+        assert!(changed);
+        let s = stale(&data);
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(s[0].0, big);
+        assert!(s[0].1 >= 6 << 20, "{s:?}");
+        assert_eq!(data.read().as_ref().unwrap().summary.stale_count, 1);
+        // It's deleted again: nothing left to count, no longer stale.
+        std::fs::remove_dir_all(&dir).unwrap();
+        apply_changes(&data, &pending, vec![dir.join("part1.bin")], false);
+        assert!(stale(&data).is_empty());
+    }
+
+    #[test]
+    fn small_changes_add_up_in_the_top_level_folder() {
+        let t = sandbox();
+        let root = t.path().canonicalize().unwrap();
+        let top = root.join("top");
+        let mut changed = Vec::new();
+        for i in 0..3 {
+            let b = big_folder(&top.join(format!("b{i}")));
+            let f = b.join("new.bin");
+            changed.push(f);
+        }
+        std::fs::write(top.join("pad.bin"), vec![1u8; 4096]).unwrap();
+        let data = scan_tmp(&root, small_limits());
+        // Each 800 KiB: under 1 MiB on its own, 2.4 MiB together.
+        for f in &changed {
+            write(f, 800 << 10);
+        }
+        let pending = live::Pending::default();
+        apply_changes(&data, &pending, changed, false);
+        let s = stale(&data);
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(s[0].0, top);
+    }
+
+    #[test]
+    fn churn_is_ignored_and_refresh_keeps_a_folder_fresh() {
+        let t = sandbox();
+        let root = t.path().canonicalize().unwrap();
+        let big = big_folder(&root);
+        let cache = big.join("Cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let data = scan_tmp(&root, small_limits());
+        let pending = live::Pending::default();
+        // 5 MiB appearing in a cache folder: never stale.
+        let junk = cache.join("blob");
+        write(&junk, 5 << 20);
+        assert!(apply_changes(&data, &pending, vec![junk], false).is_none());
+        assert!(stale(&data).is_empty());
+        // A real 5 MiB file: stale until refreshed.
+        let real = big.join("video.mp4");
+        write(&real, 5 << 20);
+        apply_changes(&data, &pending, vec![real.clone()], false);
+        assert_eq!(stale(&data).len(), 1);
+        recount(&data, &big, 2, &|_, _| {}).unwrap();
+        assert!(stale(&data).is_empty());
+        assert!(size_of(&data, &real).is_some());
+        // Afterwards a tiny change doesn't bring it back.
+        let tiny = big.join("tiny.txt");
+        write(&tiny, 100);
+        apply_changes(&data, &pending, vec![tiny], false);
+        assert!(stale(&data).is_empty());
+    }
+
+    #[test]
+    fn a_burst_of_writes_across_programdata_flags_nothing() {
+        let t = sandbox();
+        let root = t.path().canonicalize().unwrap();
+        let vendors: Vec<PathBuf> = (0..30)
+            .map(|i| {
+                big_folder_at(
+                    &root
+                        .join("ProgramData")
+                        .join(format!("Vendor{i}"))
+                        .join("Data"),
+                )
+            })
+            .collect();
+        let data = scan_tmp(&root, small_limits());
+        let pending = live::Pending::default();
+        // Every vendor writes a few new small files and rewrites one it had;
+        // one of them adds 8 MiB (meaningful anywhere else).
+        let mut changed = Vec::new();
+        for (i, v) in vendors.iter().enumerate() {
+            for j in 0..3 {
+                let f = v.join(format!("log{j}.etl"));
+                write(&f, 100 << 10);
+                changed.push(f);
+            }
+            write(&v.join("f0.bin"), 64 << 10);
+            changed.push(v.join("f0.bin"));
+            if i == 7 {
+                let big = v.join("update.cab");
+                write(&big, 8 << 20);
+                changed.push(big);
+            }
+        }
+        apply_changes(&data, &pending, changed, false);
+        assert!(stale(&data).is_empty(), "{:?}", stale(&data));
         let g = data.read();
         let d = g.as_ref().unwrap();
-        assert_eq!(d.summary.stale_count, 1);
-        let marks = stale_marks(d);
-        assert!(marks.contains(&0));
-        let st = status_of(d, 0);
-        assert_eq!(st.stale.len(), 1);
+        assert_eq!(d.summary.stale_count, 0);
+        assert!(stale_marks(d).is_empty());
+        assert_eq!(status_of(d, 0).stale.len(), 0);
+        // The big one is recounted quietly in the background instead.
+        assert_eq!(quiet_folders(d), vec![vendors[7].clone()]);
+    }
+
+    #[test]
+    fn lost_events_are_not_shown_as_stale() {
+        let t = sandbox();
+        let root = t.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        let data = scan_tmp(&root, live::Limits::default());
+        let pending = live::Pending::default();
+        assert!(apply_changes(&data, &pending, vec![], true).is_none());
+        assert!(stale(&data).is_empty());
     }
 
     #[test]
     fn changes_outside_the_scan_are_ignored() {
-        let t = tempfile::tempdir().unwrap();
+        let t = sandbox();
         let root = t.path().canonicalize().unwrap();
         let inside = root.join("in");
         std::fs::create_dir_all(&inside).unwrap();
-        let data = scan_tmp(&inside);
+        let data = scan_tmp(&inside, live::Limits::default());
         let pending = live::Pending::default();
         assert!(apply_changes(&data, &pending, vec![root.join("other.txt")], false).is_none());
     }

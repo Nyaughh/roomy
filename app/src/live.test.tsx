@@ -16,7 +16,13 @@ vi.mock("@tauri-apps/api/core", () => ({
     return answers[cmd]?.(args) ?? null;
   }),
 }));
-vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
+const listeners: ((e: { payload: unknown }) => void)[] = [];
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async (_name: string, cb: (e: { payload: unknown }) => void) => {
+    listeners.push(cb);
+    return () => {};
+  }),
+}));
 vi.mock("@tauri-apps/plugin-opener", () => ({ revealItemInDir: vi.fn() }));
 
 const { Freshness } = await import("./components/Freshness");
@@ -80,23 +86,21 @@ afterEach(() => {
 });
 
 describe("freshness badge", () => {
-  it("ticks 'Updated … ago' and says whether it's live", () => {
+  it("shows only 'Updated … ago', ticking", () => {
     vi.useFakeTimers();
     vi.setSystemTime(1_700_000_005_000);
     act(() =>
       root.render(<Freshness summary={summary({ lastUpdated: 1_700_000_000_000 })} live={{ ...initialLive, watching: true }} onSummary={() => {}} />),
     );
     const badge = () => host.querySelector('[data-testid="freshness"]')!;
-    expect(badge().textContent).toContain("Live");
-    expect(badge().textContent).toContain("Updated 5 s ago");
-    expect(badge().className).toContain("live");
+    expect(badge().textContent).toBe("Updated just now");
     act(() => vi.advanceTimersByTime(10_000));
-    expect(badge().textContent).toContain("Updated 15 s ago");
+    expect(badge().textContent).toBe("Updated just now");
     act(() => vi.advanceTimersByTime(60_000));
-    expect(badge().textContent).toContain("Updated 1 min ago");
+    expect(badge().textContent).toBe("Updated 1m ago");
   });
 
-  it("shows 'Not live' and lists out-of-date folders with a refresh each", async () => {
+  it("lists out-of-date folders with a refresh each", async () => {
     vi.setSystemTime?.(Date.now());
     const s = summary({ watching: false, staleCount: 1 });
     answers.refresh_node = () => summary({ generation: 5, watching: false });
@@ -106,7 +110,6 @@ describe("freshness badge", () => {
         <Freshness summary={s} live={{ ...initialLive, watching: false, stale: [{ id: 42, path: "C:\\Users\\me\\Videos" }] }} onSummary={onSummary} />,
       ),
     );
-    expect(host.textContent).toContain("Not live");
     const chip = [...host.querySelectorAll("button")].find((b) => b.textContent === "1 folder out of date")!;
     await act(async () => chip.click());
     const dialog = document.querySelector('[role="dialog"]')!;
@@ -115,6 +118,55 @@ describe("freshness badge", () => {
     await act(async () => refresh.click());
     expect(calls.find((c) => c.cmd === "refresh_node")?.args).toEqual({ id: 42 });
     expect(onSummary).toHaveBeenCalledWith(expect.objectContaining({ generation: 5 }));
+  });
+
+  it("has no status dot, no 'Live' and no separator", async () => {
+    await act(async () => root.render(<Freshness summary={summary({ lastUpdated: Date.now() })} live={{ ...initialLive, watching: true }} onSummary={() => {}} />));
+    const b = host.querySelector<HTMLElement>('[data-testid="freshness"]')!;
+    expect(b.textContent).toBe("Updated just now");
+    expect(b.children.length).toBe(0);
+    expect(host.textContent).not.toContain("Live");
+    expect(host.textContent).not.toContain("·");
+  });
+
+  it("groups out-of-date folders by top-level folder and caps the list", async () => {
+    const stale = Array.from({ length: 15 }, (_, i) => ({
+      id: 100 + i,
+      path: `C:\\${i < 10 ? "Users" : "Games"}\\f${i}`,
+      delta: (15 - i) * GB,
+    }));
+    await act(async () =>
+      root.render(<Freshness summary={summary({ staleCount: 15 })} live={{ ...initialLive, watching: true, stale }} onSummary={() => {}} />),
+    );
+    const chip = [...host.querySelectorAll("button")].find((b) => b.textContent === "15 folders out of date")!;
+    await act(async () => chip.click());
+    const dialog = document.querySelector('[role="dialog"]')!;
+    const heads = [...dialog.querySelectorAll(".review-group h3")].map((h) => h.textContent);
+    expect(heads).toEqual(["C:\\Users", "C:\\Games"]);
+    expect(dialog.querySelectorAll(".review-item").length).toBe(12);
+    expect(dialog.querySelector('[data-testid="stale-more"]')!.textContent).toMatch(/And 3 more folders, about 6(\.0+)? GB added/);
+  });
+
+  it("says how much isn't counted, and shows progress while a big folder is counted", async () => {
+    const s = summary({ watching: true, staleCount: 1 });
+    let finish!: (v: unknown) => void;
+    answers.refresh_node = () => new Promise((r) => (finish = r));
+    await act(async () =>
+      root.render(
+        <Freshness summary={s} live={{ ...initialLive, watching: true, stale: [{ id: 9, path: String.raw`C:\Windows`, delta: 3 * GB }] }} onSummary={() => {}} />,
+      ),
+    );
+    const chip = [...host.querySelectorAll("button")].find((b) => b.textContent === "1 folder out of date")!;
+    await act(async () => chip.click());
+    const dialog = document.querySelector('[role="dialog"]')!;
+    expect(dialog.querySelector('[data-testid="stale-detail"]')!.textContent).toMatch(/About 3(\.0+)? GB added/);
+    const refresh = [...dialog.querySelectorAll("button")].find((b) => b.textContent?.includes("Refresh"))!;
+    listeners.length = 0;
+    await act(async () => refresh.click());
+    await act(async () => listeners.forEach((l) => l({ payload: { type: "refresh", id: 9, files: 12345, bytes: 2 * GB, done: false } })));
+    expect(dialog.querySelector('[data-testid="stale-detail"]')!.textContent).toMatch(/Counting… 12,345 files, 2(\.0+)? GB/);
+    await act(async () => finish(summary({ generation: 6 })));
+    expect(dialog.textContent).toContain("Everything is up to date.");
   });
 });
 

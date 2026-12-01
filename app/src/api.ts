@@ -287,14 +287,17 @@ export interface LiveStatus {
   /** false: not watchable here, only free space is live. */
   watching: boolean;
   lastUpdated: number;
-  stale: { id: number; path: string }[];
+  /** Folders whose uncounted changes would visibly move the numbers. */
+  stale: { id: number; path: string; /** bytes found but not counted yet */ delta?: number }[];
   pending: number;
 }
 
 export type LiveEvent =
   | { type: "usage"; total: number; free: number; at: number }
   | { type: "updated"; summary: Summary; paths: string[]; at: number }
-  | { type: "stale"; status: LiveStatus };
+  | { type: "stale"; status: LiveStatus }
+  /** A folder being counted again (Refresh): progress, then done. */
+  | { type: "refresh"; id: number; files: number; bytes: number; done: boolean };
 
 export interface DupeFile {
   id: number;
@@ -306,6 +309,13 @@ export interface DupeGroup {
   size: number;
   wasted: number;
   files: DupeFile[];
+}
+
+/** Where roomy-cli is for this install, and whether a new terminal finds it. */
+export interface CliStatus {
+  path: string;
+  exists: boolean;
+  onPath: boolean;
 }
 
 export const api = {
@@ -336,6 +346,9 @@ export const api = {
   liveStatus: () => invoke<LiveStatus | null>("live_status"),
   findDuplicates: () => invoke<DupeGroup[]>("find_duplicates"),
   cancelDuplicates: () => invoke<void>("cancel_duplicates"),
+  cliStatus: () => invoke<CliStatus>("cli_status"),
+  /** Writes ~/.agents/skills/roomy/SKILL.md; returns the path written. */
+  installSkill: () => invoke<string>("install_skill"),
 };
 
 export function onScanProgress(cb: (p: ScanProgress) => void): Promise<UnlistenFn> {

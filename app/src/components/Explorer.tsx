@@ -92,9 +92,11 @@ export function Explorer({
     Promise.all([api.children(currentId, limit), api.treemap(currentId, 3), api.node(currentId)])
       .then(([c, t, n]) => {
         if (!alive) return;
-        setKids(c);
-        setTm(t);
-        setCrumbs(n.crumbs);
+        // A live update elsewhere on the drive often leaves this folder as it
+        // was: keep the same objects so the list and treemap don't redraw.
+        setKids((p) => same(p, c));
+        setTm((p) => same(p, t));
+        setCrumbs((p) => same(p, n.crumbs));
       })
       .catch((e) => {
         if (!alive) return;
@@ -444,4 +446,9 @@ export function GapExplain({ summary }: { summary: Summary }) {
       ))}
     </div>
   );
+}
+
+/** `next`, or `prev` when they hold the same data. */
+function same<T>(prev: T, next: T): T {
+  return prev != null && JSON.stringify(prev) === JSON.stringify(next) ? prev : next;
 }

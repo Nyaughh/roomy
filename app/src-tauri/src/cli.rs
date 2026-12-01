@@ -760,19 +760,7 @@ fn skill(what: SkillCmd, json: bool) -> Result<i32, Fail> {
     match what {
         SkillCmd::Print => print!("{}", clean::skill_markdown()),
         SkillCmd::Install { dir } => {
-            let base = match dir {
-                Some(d) => d,
-                None => dirs::home_dir()
-                    .ok_or_else(|| Fail(ERROR, "Can't find your home folder; pass --dir.".into()))?
-                    .join(".agents")
-                    .join("skills"),
-            };
-            let folder = base.join("roomy");
-            std::fs::create_dir_all(&folder)
-                .map_err(|e| Fail(ERROR, format!("Can't create {}: {e}", folder.display())))?;
-            let file = folder.join("SKILL.md");
-            std::fs::write(&file, clean::skill_markdown())
-                .map_err(|e| Fail(ERROR, format!("Can't write {}: {e}", file.display())))?;
+            let file = install_skill(dir).map_err(|e| Fail(ERROR, e))?;
             if json {
                 print_json(&serde_json::json!({ "path": file }));
             } else {
@@ -783,7 +771,64 @@ fn skill(what: SkillCmd, json: bool) -> Result<i32, Fail> {
     Ok(OK)
 }
 
-/// The user's PATH (HKCU\Environment\Path), for the installer.
+/// Write `<dir>/roomy/SKILL.md` (default dir: ~/.agents/skills). Used by
+/// `roomy-cli skill install` and the app's "Install skill".
+pub fn install_skill(dir: Option<PathBuf>) -> Result<PathBuf, String> {
+    let base = match dir {
+        Some(d) => d,
+        None => dirs::home_dir()
+            .ok_or("Can't find your home folder.")?
+            .join(".agents")
+            .join("skills"),
+    };
+    let folder = base.join("roomy");
+    std::fs::create_dir_all(&folder)
+        .map_err(|e| format!("Can't create {}: {e}", folder.display()))?;
+    let file = folder.join("SKILL.md");
+    std::fs::write(&file, clean::skill_markdown())
+        .map_err(|e| format!("Can't write {}: {e}", file.display()))?;
+    Ok(file)
+}
+
+/// Where roomy-cli is for this install, and whether a new terminal finds it.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliStatus {
+    /// The CLI next to the running app.
+    pub path: String,
+    pub exists: bool,
+    /// Its folder is on PATH (the user PATH in the registry on Windows,
+    /// which a new terminal picks up; a link in /usr/local/bin or
+    /// ~/.local/bin elsewhere).
+    pub on_path: bool,
+}
+
+pub fn status() -> CliStatus {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+    let path = dir.join(if cfg!(windows) {
+        "roomy-cli.exe"
+    } else {
+        "roomy-cli"
+    });
+    let on_path = if cfg!(windows) {
+        user_path::contains(&dir)
+    } else {
+        let mut links = vec![PathBuf::from("/usr/local/bin/roomy-cli")];
+        if let Some(h) = dirs::home_dir() {
+            links.push(h.join(".local/bin/roomy-cli"));
+        }
+        links.iter().any(|l| {
+            std::fs::canonicalize(l).ok() == std::fs::canonicalize(&path).ok() && l.exists()
+        })
+    };
+    CliStatus {
+        exists: path.is_file(),
+        path: path.to_string_lossy().into_owned(),
+        on_path,
+    }
+}
+
 mod user_path {
     use std::path::Path;
 
@@ -899,6 +944,53 @@ mod user_path {
             );
         }
         Ok(())
+    }
+
+    /// Is `dir` on the user PATH a new terminal would get?
+    #[cfg(windows)]
+    pub fn contains(dir: &Path) -> bool {
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::Registry::*;
+        let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let (sub, name) = (w("Environment"), w("Path"));
+        let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
+        let mut len = 0u32;
+        let value = unsafe {
+            if RegGetValueW(
+                HKEY_CURRENT_USER,
+                sub.as_ptr(),
+                name.as_ptr(),
+                flags,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut len,
+            ) != ERROR_SUCCESS
+            {
+                return false;
+            }
+            let mut buf = vec![0u16; (len as usize).div_ceil(2) + 1];
+            let mut blen = (buf.len() * 2) as u32;
+            if RegGetValueW(
+                HKEY_CURRENT_USER,
+                sub.as_ptr(),
+                name.as_ptr(),
+                flags,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut blen,
+            ) != ERROR_SUCCESS
+            {
+                return false;
+            }
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            String::from_utf16_lossy(&buf[..end])
+        };
+        edited(&value, &dir.to_string_lossy(), true).is_none()
+    }
+
+    #[cfg(not(windows))]
+    pub fn contains(_dir: &Path) -> bool {
+        false
     }
 
     #[cfg(not(windows))]

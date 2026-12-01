@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
-import { FileStack, HardDrive, House, LayoutGrid, ListChecks, PieChart, RotateCw } from "lucide-react";
+import { FileStack, HardDrive, House, LayoutGrid, ListChecks, PieChart, RotateCw, SquareTerminal } from "lucide-react";
 import { api, errorText, type AppInfo, type Suggestion, type Summary } from "../api";
 import type { Live } from "../live";
 import { bytes, count, duration, percent, plural } from "../format";
+import { CliAgentsDialog } from "./CliAgents";
 import { DeleteProvider } from "./DeleteFlow";
 import { Dialog } from "./Dialog";
 import { Explorer } from "./Explorer";
@@ -39,6 +40,7 @@ export function Results({
   const [suggLoading, setSuggLoading] = useState(false);
   const [visited, setVisited] = useState<Set<Tab>>(new Set(["storage"]));
   const [showGap, setShowGap] = useState(false);
+  const [showCli, setShowCli] = useState(false);
   const toasts = useToasts();
 
   const loadSuggestions = useCallback(() => {
@@ -156,6 +158,13 @@ export function Results({
               </>
             )}
           </div>
+          <button
+            className="nav-item cli-entry"
+            onClick={() => setShowCli(true)}
+            title="roomy-cli, the prompt for AI agents and the Roomy skill"
+          >
+            <SquareTerminal /> CLI & agents
+          </button>
           <div className="side-foot">
             <button className="btn ghost sm" onClick={onHome} title="Pick another drive or folder">
               <House /> New scan
@@ -223,12 +232,14 @@ export function Results({
                   reload={loadSuggestions}
                   onSummary={setSummary}
                   isAdmin={!!info?.elevated}
+                  onOpenCli={() => setShowCli(true)}
                 />
               </div>
             )}
           </div>
         </main>
       </div>
+      {showCli && <CliAgentsDialog platform={info?.platform} onClose={() => setShowCli(false)} />}
       {showGap && (
         <Dialog
           title="Nothing hidden: here's the rest"
