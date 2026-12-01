@@ -789,6 +789,7 @@ mod user_path {
 
     /// `list` with `dir` added at the end or removed (case-insensitively,
     /// ignoring a trailing slash); None if nothing changes.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn edited(list: &str, dir: &str, add: bool) -> Option<String> {
         let norm = |s: &str| s.trim().trim_end_matches(['\\', '/']).to_lowercase();
         let want = norm(dir);
