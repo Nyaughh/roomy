@@ -250,6 +250,20 @@ kbd {
 
 /* ---------- motion preferences ---------- */
 
+/* Theme switch (see Header.astro): the whole page cross-fades as one, on one
+   duration and easing. Components' own transitions are paused meanwhile, so
+   none of them animates its colours on a schedule of its own. */
+:root.theme-switching *,
+:root.theme-switching *::before,
+:root.theme-switching *::after {
+  transition: none !important;
+}
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: var(--theme-dur);
+  animation-timing-function: var(--theme-ease);
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;

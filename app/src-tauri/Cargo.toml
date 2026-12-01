@@ -1,6 +1,6 @@
 [package]
 name = "roomy"
-version = "0.1.2"
+version = "0.1.3"
 description = "Roomy — make room. A fast storage analyzer and cleaner."
 authors = ["Roomy"]
 edition = "2021"
