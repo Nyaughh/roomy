@@ -90,6 +90,22 @@ jobs:
       - name: Install frontend dependencies
         working-directory: app
         run: pnpm install --frozen-lockfile
+      - name: Build roomy-cli as a universal binary (macOS)
+        # The universal bundle lipo-merges only the app binary; the CLI that
+        # ships next to it (Contents/MacOS/roomy-cli) is merged here.
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd app && pnpm build)
+          cd app/src-tauri
+          cargo build --release --bin roomy-cli --target aarch64-apple-darwin
+          cargo build --release --bin roomy-cli --target x86_64-apple-darwin
+          mkdir -p target/universal-apple-darwin/release
+          lipo -create -output target/universal-apple-darwin/release/roomy-cli \
+            target/aarch64-apple-darwin/release/roomy-cli \
+            target/x86_64-apple-darwin/release/roomy-cli
+          lipo -info target/universal-apple-darwin/release/roomy-cli
       - name: Build installers and signed updater artifacts
         uses: tauri-apps/tauri-action@v0
         env:
