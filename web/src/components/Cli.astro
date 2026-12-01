@@ -1,0 +1,280 @@
+---
+// roomy-cli: the command-line tool that ships with the app. Keep in step with `roomy-cli --help`
+// and the README's "Command line" section.
+const commands = [
+  { c: "roomy-cli drives", d: "Drives with total, used and free space." },
+  { c: "roomy-cli scan <path> [--top N]", d: "Scan a folder or drive: totals and the biggest items directly inside it (15 unless you set --top)." },
+  { c: "roomy-cli biggest <path> [--files] [--folders] [-n N] [--depth D]", d: "The biggest folders and files anywhere under a path: 20 of each, 3 levels deep, unless you say otherwise." },
+  { c: "roomy-cli suggest [--projects <path>]", d: "What Roomy suggests cleaning, and exactly what each suggestion removes. --projects also finds node_modules, target, .venv and other rebuildable folders under that path." },
+  { c: "roomy-cli clean <id>... [--path <p>]... [--projects <path>] [--yes]", d: "Clean suggestions by id, such as user-temp or npm-cache. A dry run unless you add --yes. --path keeps it to items suggest listed." },
+  { c: "roomy-cli history [-n N]", d: "Past cleans from the app and the CLI. history show <id> for one in full, history path for its folder." },
+  { c: "roomy-cli agent-prompt", d: "Print the prompt that teaches an AI agent to use roomy-cli safely." },
+  { c: "roomy-cli skill install [--dir <dir>]", d: "Write <dir>/roomy/SKILL.md (default ~/.agents/skills). skill print shows it." },
+];
+
+const example = [
+  { cmd: "roomy-cli suggest --projects ~/code", note: "what could go" },
+  { cmd: "roomy-cli clean user-temp npm-cache", note: "dry run, deletes nothing" },
+  { cmd: "roomy-cli clean user-temp npm-cache --yes", note: "now for real" },
+  { cmd: "roomy-cli history -n 1 --json", note: "what happened, as JSON" },
+];
+
+// Flags inside descriptions render as code that never breaks at its hyphens.
+const flagged = (text: string) => text.split(/(--[a-z][\w-]*)/);
+
+const rails = [
+  { t: "Dry run by default.", b: "clean lists every item, its size and how it would go, and touches nothing until you add --yes." },
+  { t: "Only suggested items.", b: "clean takes ids from suggest, and every --path must be one it listed. Project folders, your own files, are only cleaned when you name each one." },
+  { t: "Every clean on record.", b: "App and CLI runs share one history: what was removed, the space freed and each failure with its reason. Ctrl+C stops after the current item." },
+  { t: "JSON everywhere.", b: "Add --json to any command for machine-readable output. Exit codes: 0 ok, 1 error, 2 bad usage, 3 a clean finished with failures." },
+];
+---
+
+<section id="cli" class="section cli" aria-labelledby="cli-title">
+  <div class="container">
+    <div class="cols">
+      <div class="section-head">
+        <p class="kicker">Command line</p>
+        <h2 id="cli-title" class="title-1">Roomy in your terminal.</h2>
+        <p class="lead">
+          <code>roomy-cli</code> comes with the app and runs the same scanner, suggestions and cleanup engine. Readable
+          output for you, <code>--json</code> for scripts and agents.
+        </p>
+        <ul class="where">
+          <li>
+            <strong>Windows</strong>: <code>roomy-cli.exe</code> sits next to the app, and the installer adds that folder to your
+            <code>PATH</code>. Open a new terminal after installing.
+          </li>
+          <li>
+            <strong>Mac</strong>: the install command links <code>/usr/local/bin/roomy-cli</code>. Installed from the
+            .dmg? Link it yourself:
+            <code class="block">sudo mkdir -p /usr/local/bin && sudo ln -sfn /Applications/Roomy.app/Contents/MacOS/roomy-cli /usr/local/bin/roomy-cli</code>
+          </li>
+        </ul>
+      </div>
+
+      <figure class="term" aria-label="Example roomy-cli session">
+        <div class="term-bar" aria-hidden="true"><span></span><span></span><span></span></div>
+        <pre><code>{example.map((e) => (
+          <span class="line"><span class="ps" aria-hidden="true">$ </span>{e.cmd}<span class="cm">  # {e.note}</span>{"\n"}</span>
+        ))}</code></pre>
+      </figure>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <caption class="sr-only">roomy-cli commands</caption>
+        <thead>
+          <tr><th scope="col">Command</th><th scope="col">What it does</th></tr>
+        </thead>
+        <tbody>
+          {commands.map((r) => (
+            <tr>
+              <th scope="row"><code>{r.c}</code></th>
+              <td>{flagged(r.d).map((part, i) => (i % 2 ? <code class="flag">{part}</code> : part))}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+
+    <ul class="rails">
+      {rails.map((r) => (
+        <li>
+          <h3>{r.t}</h3>
+          <p>{flagged(r.b).map((part, i) => (i % 2 ? <code class="flag">{part}</code> : part))}</p>
+        </li>
+      ))}
+    </ul>
+  </div>
+</section>
+
+<style>
+  .cols {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: clamp(2rem, 6vw, 5rem);
+    align-items: start;
+  }
+  .lead code,
+  .where code {
+    white-space: nowrap;
+    padding: 0.05rem 0.35rem;
+    border-radius: 6px;
+    background: var(--sunken);
+    color: var(--ink);
+  }
+  .where {
+    display: grid;
+    gap: 0.9rem;
+    margin: 1.75rem 0 0;
+    padding: 0;
+    list-style: none;
+    color: var(--ink-2);
+    font-size: 0.95rem;
+  }
+  .where strong {
+    color: var(--ink);
+    font-weight: 600;
+  }
+  .where .block {
+    display: block;
+    white-space: normal;
+    margin-top: 0.5rem;
+    padding: 0.6rem 0.8rem;
+    border-radius: var(--radius-field);
+    font-size: 0.82rem;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+    user-select: all;
+  }
+
+  .term {
+    margin: 0;
+    border-radius: var(--radius-window);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    box-shadow: var(--shadow-window);
+    overflow: hidden;
+  }
+  .term-bar {
+    display: flex;
+    gap: 6px;
+    padding: 0.75rem 1rem;
+    border-bottom: 1px solid var(--line);
+  }
+  .term-bar span {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--line-strong);
+  }
+  .term pre {
+    margin: 0;
+    padding: 1.1rem 1.25rem 1.25rem;
+    overflow-x: auto;
+    font-size: 0.85rem;
+    line-height: 1.9;
+  }
+  .term code {
+    font-size: inherit;
+    color: var(--ink);
+  }
+  .line {
+    display: block;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .ps {
+    color: var(--ink-3);
+    user-select: none;
+  }
+  .cm {
+    color: var(--ink-3);
+  }
+
+  .table-wrap {
+    margin-top: clamp(2.5rem, 5vw, 3.5rem);
+    border-radius: var(--radius-card);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    padding: 0.5rem 1.25rem 0.6rem;
+    overflow-x: auto;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.9rem;
+  }
+  th,
+  td {
+    text-align: left;
+    vertical-align: top;
+    padding: 0.7rem 0.25rem;
+    border-bottom: 1px solid var(--line);
+    font-weight: 400;
+  }
+  tbody tr:last-child th,
+  tbody tr:last-child td {
+    border-bottom: 0;
+  }
+  thead th {
+    color: var(--ink-3);
+    font-size: 0.8rem;
+    font-weight: 560;
+  }
+  tbody th {
+    width: 46%;
+    padding-right: 1.5rem;
+  }
+  tbody th code {
+    font-size: 0.85rem;
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+  td {
+    color: var(--ink-2);
+  }
+  .flag {
+    white-space: nowrap;
+    font-size: 0.85em;
+    color: var(--ink);
+  }
+
+  .rails {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 2rem;
+    margin: clamp(2.5rem, 5vw, 3.5rem) 0 0;
+    padding: 0;
+    list-style: none;
+  }
+  .rails li {
+    padding-top: 1.1rem;
+    border-top: 1px solid var(--line-strong);
+  }
+  .rails h3 {
+    font-size: 1rem;
+    letter-spacing: -0.01em;
+  }
+  .rails p {
+    margin-top: 0.35rem;
+    color: var(--ink-2);
+    font-size: 0.9375rem;
+  }
+
+  @media (max-width: 900px) {
+    .cols {
+      grid-template-columns: 1fr;
+    }
+    .rails {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+  @media (max-width: 640px) {
+    tbody tr {
+      display: grid;
+      gap: 0.25rem;
+      padding: 0.7rem 0;
+      border-bottom: 1px solid var(--line);
+    }
+    tbody tr:last-child {
+      border-bottom: 0;
+    }
+    tbody th,
+    tbody td {
+      width: auto;
+      padding: 0;
+      border: 0;
+    }
+    thead {
+      display: none;
+    }
+  }
+  @media (max-width: 560px) {
+    .rails {
+      grid-template-columns: 1fr;
+      gap: 1.25rem;
+    }
+  }
+</style>

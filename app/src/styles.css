@@ -1792,24 +1792,32 @@ kbd {
   color: var(--viz-label);
   flex: none;
 }
-/* Real app icons keep the same rounded tile, on a soft wash of the category colour. */
-.avatar.has-icon {
-  overflow: hidden;
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 6%, transparent);
+/* Real app icons and the letter fallback stand on their own: no tile, no
+   tint, no outline. Same square as before, so names stay aligned. */
+.avatar.has-icon,
+.avatar.letter,
+.avatar.loading {
+  background: none;
+  box-shadow: none;
+  border-radius: 0;
 }
 .avatar.has-icon img {
-  width: 22px;
-  height: 22px;
+  width: 100%;
+  height: 100%;
   object-fit: contain;
   display: block;
   user-select: none;
   animation: icon-in var(--dur-fast) var(--ease);
 }
-/* Launcher art (Steam) is a square picture: fill the tile. */
+/* Launcher art (Steam) is a square picture: its own corners, nothing behind it. */
 .avatar.has-icon.art img {
-  width: 100%;
-  height: 100%;
   object-fit: cover;
+  border-radius: 6px;
+}
+.avatar.letter {
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
 }
 .avatar.lg {
   width: 40px;
@@ -1817,13 +1825,11 @@ kbd {
   border-radius: 10px;
   font-size: 17px;
 }
-.avatar.lg.has-icon img {
-  width: 30px;
-  height: 30px;
+.avatar.lg.letter {
+  font-size: 24px;
 }
 .avatar.lg.has-icon.art img {
-  width: 100%;
-  height: 100%;
+  border-radius: 8px;
 }
 @keyframes icon-in {
   from {
@@ -1929,5 +1935,277 @@ body:has(.update-card) .toasts {
 @media (prefers-reduced-motion: reduce) {
   .update-card {
     animation: none;
+  }
+}
+
+/* ---------- Cleaning: review, progress, summary, history ---------- */
+
+.review-how {
+  font-size: 13px;
+  color: var(--ink-2);
+  margin: -2px 0 8px;
+}
+.review-item .ri-what {
+  font-size: 11.5px;
+  color: var(--ink-2);
+  margin-top: 1px;
+}
+.sugg-tools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: -12px 0 14px;
+  min-height: 30px;
+}
+.last-clean {
+  font-size: 13px;
+}
+.agent-copy {
+  display: inline-flex;
+  align-items: center;
+}
+.btn.clean-status {
+  font-variant-numeric: tabular-nums;
+}
+.clean-bar {
+  height: 8px;
+  margin: 2px 0 12px;
+}
+.clean-bar .fill {
+  transition: width var(--dur-base) var(--ease);
+}
+.clean-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  font-size: 13px;
+  color: var(--ink-2);
+  margin-bottom: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.clean-stats b {
+  color: var(--ink);
+  font-weight: 650;
+}
+.clean-current {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-height: 74px;
+}
+.cc-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.cc-name {
+  font-weight: 650;
+  min-width: 0;
+}
+.cc-size {
+  margin-left: auto;
+  white-space: nowrap;
+}
+.cc-path,
+.cc-file {
+  font-size: 11.5px;
+  color: var(--faint);
+  padding-left: 26px;
+}
+.cc-what {
+  font-size: 12.5px;
+  color: var(--ink-2);
+  padding-left: 26px;
+}
+.outcomes {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.outcome {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--bg);
+}
+.outcome .o-icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  margin-top: 2px;
+  color: var(--faint);
+}
+.outcome.ok .o-icon {
+  color: var(--positive);
+}
+.outcome.warn .o-icon {
+  color: var(--amber);
+}
+.outcome.bad .o-icon {
+  color: var(--coral);
+}
+.o-main {
+  flex: 1;
+  min-width: 0;
+}
+.o-name {
+  font-weight: 550;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.o-path {
+  font-size: 11.5px;
+  color: var(--faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.o-note {
+  font-size: 12px;
+  color: var(--ink-2);
+  margin-top: 2px;
+}
+.o-size {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.o-fails {
+  margin-top: 4px;
+  font-size: 12px;
+}
+.o-fails summary {
+  cursor: pointer;
+  color: var(--ink-2);
+}
+.o-fail {
+  display: flex;
+  flex-direction: column;
+  padding: 3px 0 3px 2px;
+  min-width: 0;
+  font-size: 11.5px;
+}
+.chip.bad {
+  background: var(--coral-soft);
+  color: var(--coral);
+}
+.history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.history-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  border: none;
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--text);
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+.history-row:hover {
+  background: var(--raised-2);
+}
+.history-row:disabled {
+  cursor: progress;
+}
+.h-main {
+  flex: 1;
+  min-width: 0;
+}
+.h-title {
+  font-weight: 600;
+}
+.h-sub {
+  font-size: 12px;
+  color: var(--muted);
+}
+.h-size {
+  min-width: 70px;
+  text-align: right;
+  white-space: nowrap;
+}
+.prompt-text {
+  margin: 0;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+/* ---------- Freshness: how up to date the numbers are ---------- */
+
+.freshness {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.fresh-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--line-strong);
+  flex: none;
+}
+.freshness.live .fresh-dot {
+  background: var(--positive);
+}
+.stale-chip {
+  border: none;
+  cursor: pointer;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.stale-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--amber);
+  white-space: nowrap;
+  flex: none;
+}
+.stale-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--amber);
+  flex: none;
+}
+.list-head .grow-1 {
+  flex: 1;
+  min-width: 0;
+}
+.list-head .icon-btn {
+  align-self: center;
+}
+@media (prefers-reduced-motion: reduce) {
+  .clean-bar .fill {
+    transition: none;
   }
 }

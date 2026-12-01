@@ -10,6 +10,8 @@ lock=''
 mounted=''
 needs_admin=false
 replacing=false
+cli="$dest/Contents/MacOS/roomy-cli"
+cli_note=''
 
 fail() { printf 'Roomy: %s\n' "$*" >&2; exit 1; }
 
@@ -94,6 +96,72 @@ quit_roomy() {
   fi
 }
 
+# Can someone answer a sudo password prompt? (The script itself arrives on stdin.)
+has_tty() {
+  { : </dev/tty; } 2>/dev/null
+}
+
+# True if $1 is a symlink this installer may (re)point: one to roomy-cli inside a Roomy.app.
+roomy_link() {
+  [ -L "$1" ] || return 1
+  case "$(readlink "$1")" in
+    */Roomy.app/Contents/MacOS/roomy-cli) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Put the roomy-cli command on PATH. Never fails the install: when it can't link,
+# it says how to finish by hand. Safe to run again; it only replaces its own links.
+link_cli() {
+  local bin=/usr/local/bin link=/usr/local/bin/roomy-cli
+  local by_hand="sudo mkdir -p $bin && sudo ln -sfn '$cli' $link"
+  [ -x "$cli" ] || return 0 # a build without the command-line tool
+
+  if [ -L "$link" ] && [ "$(readlink "$link")" = "$cli" ]; then
+    cli_note="The roomy-cli command is ready: $link. Try: roomy-cli --help"
+    return 0
+  fi
+  if { [ -e "$link" ] || [ -L "$link" ]; } && ! roomy_link "$link"; then
+    cli_note="Left $link alone: it isn't a link to Roomy. Run the command-line tool as $cli"
+    return 0
+  fi
+
+  if [ -d "$bin" ] && [ -w "$bin" ] && ln -sfn "$cli" "$link" 2>/dev/null; then
+    cli_note="Linked the roomy-cli command at $link. Try: roomy-cli --help"
+    return 0
+  fi
+  if has_tty; then
+    printf 'Linking roomy-cli into %s needs administrator permission.
+' "$bin" >&2
+    if sudo -- mkdir -p "$bin" </dev/null && sudo -- ln -sfn "$cli" "$link" </dev/null; then
+      cli_note="Linked the roomy-cli command at $link. Try: roomy-cli --help"
+      return 0
+    fi
+  fi
+
+  # No admin rights here: link it for this user instead and print the command for /usr/local/bin.
+  local home_bin="${HOME:-}/.local/bin"
+  if [ -n "${HOME:-}" ] &&
+    { { [ ! -e "$home_bin/roomy-cli" ] && [ ! -L "$home_bin/roomy-cli" ]; } || roomy_link "$home_bin/roomy-cli"; } &&
+    mkdir -p "$home_bin" && ln -sfn "$cli" "$home_bin/roomy-cli"; then
+    cli_note="Linked the roomy-cli command at $home_bin/roomy-cli."
+    case ":$PATH:" in
+      *":$home_bin:"*) ;;
+      *)
+        cli_note="$cli_note
+$home_bin is not on your PATH yet. Add it, then open a new Terminal window:
+  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zprofile"
+        ;;
+    esac
+    cli_note="$cli_note
+To link it for all users instead, run:
+  $by_hand"
+  else
+    cli_note="Could not put roomy-cli on your PATH. To link it, run:
+  $by_hand"
+  fi
+}
+
 main() {
   [ "$(uname -s)" = Darwin ] || fail 'This installer requires macOS.'
   trap cleanup EXIT
@@ -142,6 +210,7 @@ main() {
     in_applications mv "$dest" "$stage/previous.app"
   fi
   in_applications mv "$stage/Roomy.app" "$dest"
+  link_cli
 }
 
 # Wait for the complete function definitions before running a piped download.

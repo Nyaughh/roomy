@@ -11,4 +11,11 @@ export default defineConfig({
   },
   prefetch: false,
   devToolbar: { enabled: false },
+  vite: {
+    server: {
+      // The agent prompt has one source, app/src/agent-prompt.md, outside this project; let the dev server read it.
+      // Paths are relative to this folder (Vite resolves them against the project root).
+      fs: { allow: [".", "../app/src/agent-prompt.md"] },
+    },
+  },
 });

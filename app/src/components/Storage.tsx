@@ -101,7 +101,11 @@ export function Storage({
     );
   }
 
-  const capacity = view.capacity ?? view.total;
+  // Free and used space stay live (live-event "usage" updates the summary); categories follow rescans.
+  const liveDrive = view.isVolume && summary.isVolume;
+  const free = liveDrive ? (summary.volumeFree ?? view.free) : view.free;
+  const used = liveDrive ? (summary.used ?? view.used) : view.used;
+  const capacity = (liveDrive ? summary.volumeTotal : null) ?? view.capacity ?? view.total;
   const hidden = (view.entities ?? []).filter((e) => e.kind === "hidden").reduce((a, e) => a + e.size, 0);
   const cats = ORDER.map((c) => view.categories.find((x) => x.category === c)!).filter((c) => c && c.size > 0);
 
@@ -112,13 +116,13 @@ export function Storage({
           <div>
             <div className="kicker">{view.isVolume ? "Storage" : "This folder"}</div>
             <div className="storage-amount">
-              {bytes(view.isVolume ? view.used : view.total)}
+              {bytes(view.isVolume ? used : view.total)}
               {view.isVolume && <span className="muted"> used of {bytes(capacity)}</span>}
             </div>
           </div>
-          {view.isVolume && view.free != null && (
+          {view.isVolume && free != null && (
             <div className="storage-free">
-              <b>{bytes(view.free)}</b>
+              <b>{bytes(free)}</b>
               <span className="muted">free</span>
             </div>
           )}
@@ -135,7 +139,7 @@ export function Storage({
             ) : null;
           })}
           {hidden > 0 && <span className="hatched" title={`Hidden & reserved: ${bytes(hidden)}`} style={{ flexGrow: hidden }} />}
-          {view.isVolume && (view.free ?? 0) > 0 && <span className="free" title={`Free: ${bytes(view.free)}`} style={{ flexGrow: view.free ?? 0 }} />}
+          {view.isVolume && (free ?? 0) > 0 && <span className="free" title={`Free: ${bytes(free)}`} style={{ flexGrow: free ?? 0 }} />}
         </div>
         <div className="stack-legend">
           {cats.map((c) => (
@@ -146,7 +150,7 @@ export function Storage({
           ))}
           {view.isVolume && (
             <span>
-              <i className="free" /> Free <b>{bytes(view.free)}</b>
+              <i className="free" /> Free <b>{bytes(free)}</b>
             </span>
           )}
         </div>

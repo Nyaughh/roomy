@@ -60,3 +60,21 @@ export function joinPath(dir: string, name: string): string {
   const sep = dir.includes("\\") || /^[A-Za-z]:/.test(dir) ? "\\" : "/";
   return dir.endsWith(sep) ? dir + name : dir + sep + name;
 }
+
+/** "just now", "12 s ago", "5 min ago", "3 h ago", or a date for anything older. */
+export function ago(ms: number, now = Date.now()): string {
+  if (!ms) return "–";
+  const s = Math.max(0, Math.round((now - ms) / 1000));
+  if (s < 5) return "just now";
+  if (s < 60) return `${s} s ago`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m} min ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h} h ago`;
+  return new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+/** Date and time of an epoch-ms moment, e.g. "1 Dec 2026, 10:45". */
+export function when(ms: number): string {
+  return new Date(ms).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}

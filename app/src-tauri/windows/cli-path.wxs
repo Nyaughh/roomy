@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Roomy MSI: put the install folder (with roomy-cli.exe) on the user's PATH;
+     removed again on uninstall. -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="RoomyCliPath" Guid="6F0E4E7B-6C1D-4E0B-9C7A-3B2D9A1E5F40">
+        <Environment Id="RoomyCliPathEnv" Name="PATH" Value="[INSTALLDIR]" Permanent="no" Part="last" Action="set" System="no" />
+        <RegistryValue Root="HKCU" Key="Software\Roomy\Cli" Name="OnPath" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+  </Fragment>
+</Wix>

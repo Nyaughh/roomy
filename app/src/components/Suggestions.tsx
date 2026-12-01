@@ -1,27 +1,38 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
   Copy,
   ExternalLink,
   FolderSearch,
+  History,
   Info,
   ListChecks,
   Lock,
   RefreshCw,
   ShieldCheck,
-  TriangleAlert,
 } from "lucide-react";
 import {
   api,
   errorText,
   onDupesProgress,
-  type CleanReport,
+  type CleanEvent,
+  type CleanRecord,
   type DupeGroup,
   type Suggestion,
   type Summary,
 } from "../api";
 import { bytes, date, middleTruncate, plural } from "../format";
+import { actionWords } from "../clean-state";
+import { CopyForAgents } from "./AgentPrompt";
+import {
+  CleanHistoryDialog,
+  CleanProgressDialog,
+  CleanSummaryDialog,
+  cleanShort,
+  useCleanRun,
+  type DupeResult,
+} from "./Clean";
 import { Dialog } from "./Dialog";
 import { binName, useDelete } from "./DeleteFlow";
 import { useToasts } from "./Toasts";
@@ -46,19 +57,32 @@ function initialSel(list: Suggestion[]): Sel {
   return sel;
 }
 
+/** Per item: what happens to it, in a few words. */
+function reviewWhat(s: Suggestion): string {
+  if (s.action === "guide") return "";
+  const w = actionWords(s.action, s.deleteMode, s.minAgeHours, binName);
+  return s.action === "contents" ? `${w.what} (the folder itself stays)` : w.what;
+}
+
 function actionText(s: Suggestion): string {
-  switch (s.action) {
-    case "contents":
-      return s.minAgeHours
-        ? `Contents deleted permanently (files from the last ${s.minAgeHours >= 48 ? `${s.minAgeHours / 24} days` : "day"} kept)`
-        : "Contents deleted permanently";
-    case "whole":
-      return "Deleted permanently";
-    case "recycleBin":
-      return `${binName} emptied`;
-    default:
-      return "";
-  }
+  if (s.action === "guide") return "";
+  const w = actionWords(s.action, s.deleteMode, s.minAgeHours, binName);
+  return `${w.what}, ${w.how}${w.keep ? ` (${w.keep})` : ""}`;
+}
+
+function emptyRecord(): CleanRecord {
+  const now = Date.now();
+  return {
+    id: `dupes-${now}`,
+    source: "app",
+    version: "",
+    startedAt: now,
+    finishedAt: now,
+    cancelled: false,
+    items: [],
+    outcomes: [],
+    totals: { items: 0, removed: 0, partial: 0, skipped: 0, failed: 0, freed: 0, shared: 0, removedFiles: 0 },
+  };
 }
 
 export function Suggestions({
@@ -81,8 +105,13 @@ export function Suggestions({
   const [sel, setSel] = useState<Sel>({});
   const [open, setOpen] = useState<Set<string>>(new Set());
   const [reviewing, setReviewing] = useState(false);
-  const [running, setRunning] = useState(false);
-  const [result, setResult] = useState<{ report: CleanReport; trashed: number } | null>(null);
+  const [starting, setStarting] = useState(false);
+  // Which clean dialog shows: live progress or the summary. Closing never stops the run.
+  const [view, setView] = useState<"progress" | "summary" | null>(null);
+  const [dupeResult, setDupeResult] = useState<DupeResult | null>(null);
+  const [history, setHistory] = useState(false);
+  // A clean of duplicate copies only (no suggestion items): a summary with no record of its own.
+  const [solo, setSolo] = useState<CleanRecord | null>(null);
   const [dupes, setDupes] = useState<DupeGroup[] | null>(null);
   const [dupesRunning, setDupesRunning] = useState(false);
   const [dupeProgress, setDupeProgress] = useState({ done: 0, total: 0 });
@@ -106,6 +135,9 @@ export function Suggestions({
   const dupeSelSize = dupeFiles.filter((f) => dupeSel.has(f.id)).reduce((a, f) => a + f.size, 0);
   const total = list.reduce((a, s) => a + selectedSize(s), 0) + dupeSelSize;
   const selCount = list.reduce((a, s) => a + (sel[s.id]?.size ?? 0), 0) + dupeSel.size;
+  const selFiles =
+    list.reduce((a, s) => a + s.items.filter((i) => sel[s.id]?.has(i.path)).reduce((x, i) => x + i.files, 0), 0) +
+    dupeSel.size;
   const recommendedTotal = list
     .filter((s) => s.category !== "review" && selectable(s))
     .reduce((a, s) => a + s.size, 0);
@@ -135,36 +167,79 @@ export function Suggestions({
     }
   };
 
+  // True between pressing Clean and start_clean answering; a quick clean can finish in between.
+  const startingRef = useRef(false);
+  const onDone = useCallback(
+    (e: Extract<CleanEvent, { type: "done" }>) => {
+      if (e.summary) onSummary(e.summary);
+      reload();
+      // Already watching it: move straight on to the summary. Otherwise say so quietly.
+      setView((v) => {
+        if (v === "progress" || startingRef.current) return "summary";
+        if (v === null) {
+          toasts.ok(
+            e.record.cancelled
+              ? `Clean stopped. ${bytes(e.record.totals.freed)} freed.`
+              : `Clean finished. ${bytes(e.record.totals.freed)} freed.`,
+          );
+        }
+        return v;
+      });
+    },
+    [onSummary, reload, toasts],
+  );
+  const run = useCleanRun(onDone);
+  const running = run.running || starting;
+
   const clean = async () => {
     if (running) return;
-    setRunning(true);
+    setStarting(true);
+    startingRef.current = true;
+    setDupeResult(null);
     try {
       const selections = list.flatMap((s) =>
         [...(sel[s.id] ?? [])].map((path) => ({ suggestionId: s.id, path })),
       );
-      const report = await api.cleanSuggestions(selections);
-      let trashed = 0;
+      // Duplicate copies go to the bin first; that's quick and keeps them recoverable.
       if (dupeSel.size) {
         const r = await api.deleteNodes([...dupeSel], "trash");
-        trashed = r.bytes;
-        if (r.summary) report.summary = r.summary;
-        for (const x of r.results) if (!x.ok && x.error) report.errors.push(x.error);
-        setDupes((d) =>
-          d
-            ?.map((g) => ({ ...g, files: g.files.filter((f) => !dupeSel.has(f.id) || !r.results.find((x) => x.id === f.id)?.ok) }))
-            .filter((g) => g.files.length > 1) ?? null,
+        const byId = new Map(dupeFiles.map((f) => [f.id, f.path]));
+        const ok = r.results.filter((x) => x.ok);
+        setDupeResult({
+          trashed: r.bytes,
+          moved: ok.length,
+          failed: r.results.filter((x) => !x.ok).map((x) => ({ path: byId.get(x.id) ?? x.name, error: x.error ?? "Couldn't move it." })),
+        });
+        if (r.summary) onSummary(r.summary);
+        setDupes(
+          (d) =>
+            d
+              ?.map((g) => ({ ...g, files: g.files.filter((f) => !dupeSel.has(f.id) || !r.results.find((x) => x.id === f.id)?.ok) }))
+              .filter((g) => g.files.length > 1) ?? null,
         );
         setDupeSel(new Set());
       }
-      if (report.summary) onSummary(report.summary);
-      setResult({ report, trashed });
-      reload();
+      if (selections.length) {
+        setSolo(null);
+        await run.start(selections);
+        setView("progress");
+      } else {
+        setSolo(emptyRecord());
+        setView("summary");
+      }
+      setReviewing(false);
     } catch (e) {
       toasts.err(errorText(e));
     } finally {
-      setRunning(false);
-      setReviewing(false);
+      startingRef.current = false;
+      setStarting(false);
     }
+  };
+  // The progress view turns into the summary once the run is done.
+  const shown = view === "progress" && run.state.done ? "summary" : view;
+
+  const cancel = () => {
+    run.cancel().catch((e) => toasts.err(errorText(e)));
   };
 
   return (
@@ -192,10 +267,39 @@ export function Suggestions({
         <button className="btn ghost" onClick={reload} disabled={loading} title="Check again">
           {loading ? <span className="spinner" /> : <RefreshCw />}
         </button>
-        <button className="btn primary lg" disabled={!selCount || running} onClick={() => setReviewing(true)}>
-          {running && <span className="spinner" />}
-          {running ? "Cleaning…" : "Review & clean"}
+        {run.running ? (
+          <button className="btn lg clean-status" onClick={() => setView("progress")} title="Show progress">
+            <span className="spinner" />
+            {cleanShort(run.state)}
+          </button>
+        ) : (
+          <button className="btn primary lg" disabled={!selCount || running} onClick={() => setReviewing(true)}>
+            {starting && <span className="spinner" />}
+            {starting ? "Starting…" : "Review & clean"}
+          </button>
+        )}
+      </div>
+      <div className="sugg-tools">
+        {run.state.done && run.state.record && (
+          <span className="muted last-clean">
+            Last clean: {bytes(run.state.record.totals.freed)} freed ·{" "}
+            <button
+              className="link"
+              onClick={() => {
+                setSolo(null);
+                if (solo) setDupeResult(null);
+                setView("summary");
+              }}
+            >
+              See summary
+            </button>
+          </span>
+        )}
+        <span style={{ flex: 1 }} />
+        <button className="btn ghost sm" onClick={() => setHistory(true)}>
+          <History /> Clean history
         </button>
+        <CopyForAgents />
       </div>
 
       {SECTIONS.map((sec) => {
@@ -373,28 +477,29 @@ export function Suggestions({
         <Dialog
           wide
           title={`Clean up ${bytes(total)}?`}
-          description="Here's exactly what Roomy will remove. Nothing happens until you confirm."
-          // Closing never waits on the clean: it keeps going and the result shows when it's done.
-          onClose={() => setReviewing(false)}
+          description="Here's exactly what Roomy will remove and how. Nothing happens until you confirm."
+          onClose={() => !starting && setReviewing(false)}
           footer={
             <>
-              <span className="left">{running ? "You can close this; cleaning continues." : plural(selCount, "item")}</span>
-              <button className="btn" onClick={() => setReviewing(false)} data-autofocus>
-                {running ? "Close" : "Cancel"}
+              <span className="left">
+                {plural(selCount, "item")} · {plural(selFiles, "file")}
+              </span>
+              <button className="btn" onClick={() => setReviewing(false)} disabled={starting} data-autofocus>
+                Cancel
               </button>
               <button className="btn primary" onClick={clean} disabled={running}>
-                {running && <span className="spinner" />}
-                {running ? "Cleaning…" : `Clean up ${bytes(total)}`}
+                {starting && <span className="spinner" />}
+                {starting ? "Starting…" : `Clean up ${bytes(total)}`}
               </button>
             </>
           }
         >
-          {list.some((s) => (sel[s.id]?.size ?? 0) > 0 && s.action !== "recycleBin") && (
+          {list.some((s) => (sel[s.id]?.size ?? 0) > 0 && s.action !== "recycleBin" && s.deleteMode === "permanent") && (
             <div className="info-box">
               <Info />
               <div>
                 Caches and temporary files are deleted permanently: moving them to the {binName} wouldn't free any space.
-                Files that are in use are skipped.
+                Files that are in use are left alone and listed at the end. You can stop at any time.
               </div>
             </div>
           )}
@@ -404,8 +509,8 @@ export function Suggestions({
               <div className="review-group" key={s.id}>
                 <h3>
                   {s.title} · {bytes(selectedSize(s))}
-                  <span className="chip">{actionText(s)}</span>
                 </h3>
+                <div className="review-how">{actionText(s)}.</div>
                 <div className="review-list">
                   {s.items
                     .filter((i) => sel[s.id].has(i.path))
@@ -413,7 +518,12 @@ export function Suggestions({
                       <div className="review-item" key={i.path}>
                         <div className="ri-main">
                           <div className="ri-name">{i.label}</div>
-                          <div className="ri-path">{i.path === "recycle-bin" ? `Everything in the ${binName}` : i.path}</div>
+                          <div className="ri-path" title={i.path}>
+                            {i.path === "recycle-bin" ? `Everything in the ${binName}` : i.path}
+                          </div>
+                          <div className="ri-what">
+                            {plural(i.files, "file")} · {reviewWhat(s)}
+                          </div>
                         </div>
                         <b>{bytes(i.size)}</b>
                       </div>
@@ -423,10 +533,8 @@ export function Suggestions({
             ))}
           {dupeSel.size > 0 && (
             <div className="review-group">
-              <h3>
-                Duplicate copies · {bytes(dupeSelSize)}
-                <span className="chip">Moved to {binName}</span>
-              </h3>
+              <h3>Duplicate copies · {bytes(dupeSelSize)}</h3>
+              <div className="review-how">Each copy is moved to the {binName}; the other copies stay where they are.</div>
               <div className="review-list">
                 {dupeFiles
                   .filter((f) => dupeSel.has(f.id))
@@ -436,6 +544,7 @@ export function Suggestions({
                         <div className="ri-path" style={{ color: "var(--text)" }}>
                           {f.path}
                         </div>
+                        <div className="ri-what">1 file · Move to the {binName}</div>
                       </div>
                       <b>{bytes(f.size)}</b>
                     </div>
@@ -446,51 +555,13 @@ export function Suggestions({
         </Dialog>
       )}
 
-      {result && (
-        <Dialog
-          title={
-            result.report.freed + result.trashed > 0
-              ? "Room made"
-              : result.report.shared > 0 || result.report.cleaned > 0
-                ? "Cleaned up"
-                : "Nothing was removed"
-          }
-          onClose={() => setResult(null)}
-          footer={
-            <button className="btn primary" onClick={() => setResult(null)} data-autofocus>
-              Done
-            </button>
-          }
-        >
-          <div className="result-hero">
-            <div className="amount room-mark">{bytes(result.report.freed)}</div>
-            <div className="muted">freed on your drive</div>
-            {result.trashed > 0 && (
-              <div className="muted" style={{ marginTop: 6 }}>
-                plus {bytes(result.trashed)} moved to the {binName}
-              </div>
-            )}
-            {result.report.shared > 0 && (
-              <div className="muted" style={{ marginTop: 6 }}>
-                {bytes(result.report.shared)} more was removed but is still used by other hard links, so it stays on disk
-              </div>
-            )}
-          </div>
-          {(result.report.failed > 0 || result.report.errors.length > 0) && (
-            <div className="warn-box" style={{ background: "var(--amber-soft)" }}>
-              <TriangleAlert style={{ color: "var(--amber)" }} />
-              <div>
-                {result.report.failed > 0 && <div>{plural(result.report.failed, "item was", "items were")} in use or protected and left alone. That's normal for caches of open apps.</div>}
-                {result.report.errors.slice(0, 4).map((e, i) => (
-                  <div key={i} className="muted" style={{ marginTop: 4 }}>
-                    {e}
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-        </Dialog>
+      {shown === "progress" && run.running && (
+        <CleanProgressDialog state={run.state} onCancel={cancel} onClose={() => setView(null)} />
       )}
+      {shown === "summary" && (solo ?? run.state.record) && (
+        <CleanSummaryDialog record={(solo ?? run.state.record)!} dupes={dupeResult} onClose={() => setView(null)} />
+      )}
+      {history && <CleanHistoryDialog onClose={() => setHistory(false)} />}
     </div>
   );
 }
