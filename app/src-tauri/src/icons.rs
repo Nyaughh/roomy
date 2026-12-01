@@ -82,18 +82,15 @@ fn ext_lower(p: &Path) -> String {
 
 /// True for a symlink, junction or other reparse point (never followed).
 fn is_link(md: &std::fs::Metadata) -> bool {
-    if md.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
-    {
+    let reparse = {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    false
+        md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    };
+    #[cfg(not(windows))]
+    let reparse = false;
+    md.file_type().is_symlink() || reparse
 }
 
 /// macOS's documented top-level aliases (`/tmp`, `/var`, `/etc` →
