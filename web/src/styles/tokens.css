@@ -74,6 +74,9 @@
   --dur-fast: 160ms;
   --dur-base: 240ms;
   --dur-slow: 420ms;
+  /* Theme switches: the whole page cross-fades together on this timing. */
+  --theme-dur: var(--dur-base);
+  --theme-ease: var(--ease);
 
   color-scheme: light;
 }

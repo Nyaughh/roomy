@@ -107,14 +107,16 @@ export function Treemap({
   const canvas = useRef<HTMLCanvasElement>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
   const [hover, setHover] = useState<{ node: HNode; x: number; y: number } | null>(null);
-  const [themeTick, setThemeTick] = useState(0);
+  const drawRef = useRef<() => void>(() => {});
 
   useEffect(() => {
     const el = wrap.current;
     if (!el) return;
     const ro = new ResizeObserver(() => setSize({ w: el.clientWidth, h: el.clientHeight }));
     ro.observe(el);
-    const onTheme = () => setThemeTick((t) => t + 1);
+    // Redraw right away, not on the next frame: a theme switch captures the
+    // new look straight after, so the canvas changes with everything else.
+    const onTheme = () => drawRef.current();
     window.addEventListener("roomy-theme", onTheme);
     return () => {
       ro.disconnect();
@@ -233,9 +235,10 @@ export function Treemap({
   }, [root, nodes, size, selected, hover]);
 
   useEffect(() => {
+    drawRef.current = draw;
     const id = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(id);
-  }, [draw, themeTick]);
+  }, [draw]);
 
   const hit = (e: React.MouseEvent): HNode | null => {
     const rect = canvas.current!.getBoundingClientRect();

@@ -41,13 +41,30 @@ import { LINKS } from "../site";
   };
   sync();
   btn?.addEventListener("click", () => {
-    root.dataset.theme = root.dataset.theme === "dark" ? "light" : "dark";
+    const next = root.dataset.theme === "dark" ? "light" : "dark";
     try {
-      localStorage.setItem("roomy-theme", root.dataset.theme);
+      localStorage.setItem("roomy-theme", next);
     } catch {
       /* storage unavailable: the theme still applies for this visit */
     }
-    sync();
+    // One cross-fade of the whole page on --theme-dur / --theme-ease, with
+    // components' own transitions paused (.theme-switching) so nothing
+    // animates on its own schedule. Without view transitions, or with reduced
+    // motion, everything switches at once.
+    const swap = () => {
+      root.dataset.theme = next;
+      sync();
+    };
+    root.classList.add("theme-switching");
+    const done = () => root.classList.remove("theme-switching");
+    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (typeof document.startViewTransition === "function" && !reduce) {
+      document.startViewTransition(swap).finished.finally(done);
+    } else {
+      swap();
+      void getComputedStyle(root).color;
+      requestAnimationFrame(done);
+    }
   });
 
   const header = document.querySelector(".header");

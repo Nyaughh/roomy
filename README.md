@@ -59,7 +59,7 @@ cd app
 pnpm tauri build
 ```
 
-On Windows this produces `app/src-tauri/target/release/bundle/nsis/Roomy_0.1.2_x64-setup.exe` and an `.msi` in `bundle/msi/`. On macOS use `pnpm tauri build --target universal-apple-darwin` for a universal `.dmg`.
+On Windows this produces `app/src-tauri/target/release/bundle/nsis/Roomy_0.1.3_x64-setup.exe` and an `.msi` in `bundle/msi/`. On macOS use `pnpm tauri build --target universal-apple-darwin` for a universal `.dmg`.
 
 The bundle also creates signed updater artifacts (`createUpdaterArtifacts`), so a local `pnpm tauri build` needs the updater signing key in the environment: set `TAURI_SIGNING_PRIVATE_KEY` (the key or a path to it) and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Without them the installers are built but the signing step fails.
 
