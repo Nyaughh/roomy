@@ -24,7 +24,6 @@ import {
 } from "../api";
 import { bytes, date, middleTruncate, plural } from "../format";
 import { actionWords } from "../clean-state";
-import { CopyForAgents } from "./AgentPrompt";
 import {
   CleanHistoryDialog,
   CleanProgressDialog,
@@ -92,6 +91,7 @@ export function Suggestions({
   reload,
   onSummary,
   isAdmin,
+  onOpenCli,
 }: {
   summary: Summary;
   suggestions: Suggestion[] | null;
@@ -99,6 +99,8 @@ export function Suggestions({
   reload: () => void;
   onSummary: (s: Summary) => void;
   isAdmin: boolean;
+  /** Opens "CLI & agents" (the sidebar entry). */
+  onOpenCli: () => void;
 }) {
   const toasts = useToasts();
   const del = useDelete();
@@ -299,7 +301,9 @@ export function Suggestions({
         <button className="btn ghost sm" onClick={() => setHistory(true)}>
           <History /> Clean history
         </button>
-        <CopyForAgents />
+        <button className="link quiet-link" onClick={onOpenCli} title="roomy-cli and the prompt for AI agents">
+          CLI & agents
+        </button>
       </div>
 
       {SECTIONS.map((sec) => {

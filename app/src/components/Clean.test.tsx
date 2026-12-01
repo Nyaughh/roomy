@@ -93,6 +93,7 @@ async function renderPage() {
         reload={() => {}}
         onSummary={() => {}}
         isAdmin={false}
+        onOpenCli={() => {}}
       />,
     ),
   );

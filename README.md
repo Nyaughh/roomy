@@ -33,17 +33,19 @@ Roomy is a [Tauri 2](https://tauri.app) app: a Rust backend (parallel scanner, c
   - Before: the review lists exactly what will be removed, with each item's path, size, file count and what happens to it.
   - During: the current item, a count like "12 of 30", the space freed so far, and a running list of what was removed, skipped or failed, each with its reason (in use, no permission, recent files kept, …). Cancel stops after the current item, and an item is never reported as finished when it was only half done.
   - After: a summary to review. Every clean, from the app or `roomy-cli`, is kept in a clean history you can reopen later, with a button that opens its folder.
-- **Numbers that stay current:** free and used space update live. Roomy follows changes on disk (one native watch on Windows and macOS) and rescans only the affected folders. Folders too big to rescan automatically are marked "out of date", with **Refresh this folder**, and the header shows when the data was last updated. On Linux only free space is live; refresh folders by hand.
+- **Numbers that stay current:** free and used space update live. Roomy follows changes on disk (one native watch on Windows and macOS) and rescans only the affected folders. Files Roomy already counts are updated exactly; something new in a big folder is measured and kept until it adds up. A folder is only marked "out of date" when the numbers would really move (about 100 MB or 5%, or any real addition in your own folders such as Downloads, Documents, Desktop, projects and installed apps); system churn in Windows, ProgramData and AppData is never flagged and is recounted quietly in the background. **Refresh this folder** counts one again (with progress), and the header shows when the data was last updated. On Linux only free space is live; refresh folders by hand.
 - **Clean anything:** delete from any view. Items go to the Recycle Bin/Trash by default; permanent delete is a separate, confirmed action. After a cleanup the tree updates in place, with no full rescan.
 - **Updates:** Roomy checks GitHub Releases quietly once per launch (and whenever you press the update button next to the theme toggle). When there's a new version it shows one small "Update available" card with the version; nothing is downloaded until you choose *Update and restart*. *Not now* hides that version until you check by hand. Updates are signed and verified before they're installed.
 - **Safety rails:** system folders are hard-blocked (Windows, Program Files roots, your profile root, registry hives, drive roots, …). Deletes never follow junctions or symlinks.
-- **Command line and agents:** `roomy-cli` does the same scans, suggestions and cleanups from a terminal, with `--json` on every command, and a **Copy for agents** button hands Claude, ChatGPT, Codex or any other agent a prompt that teaches it to use the CLI safely. See [Command line](#command-line-roomy-cli) and [For AI agents](#for-ai-agents).
+- **Command line and agents:** `roomy-cli` does the same scans, suggestions and cleanups from a terminal, with `--json` on every command, and **Copy for agents** hands Claude, ChatGPT, Codex or any other agent a prompt that teaches it to use the CLI safely. Both live under **CLI & agents** at the bottom of the app's sidebar (also on the start screen). See [Command line](#command-line-roomy-cli) and [For AI agents](#for-ai-agents).
 
 ### Command line (`roomy-cli`)
 
 `roomy-cli` is Roomy's command-line tool. It runs the same Rust core as the app (scanner, suggestions, cleanup engine and safety rails), so a clean from the terminal behaves exactly like one from the app and shows up in the same history.
 
 #### Where it lives
+
+In the app, **CLI & agents** (bottom of the sidebar) shows where `roomy-cli` is and whether a new terminal finds it, with the key commands ready to copy.
 
 - **Windows:** `roomy-cli.exe` sits next to the app in its install folder (`%LOCALAPPDATA%\Roomy` with `Roomy-setup-x64.exe`), and the installer adds that folder to your user `PATH`. Open a new terminal after installing.
 - **macOS:** `/Applications/Roomy.app/Contents/MacOS/roomy-cli`. The one-line installer (`curl -fsSL https://roomy.lh3k.dev/install.sh | bash`) links it as `/usr/local/bin/roomy-cli`, asking for your password if that folder needs it. Without a terminal to ask in or without admin rights, it links `~/.local/bin/roomy-cli` instead and prints the command to finish by hand. If you installed from the `.dmg`, link it yourself:
@@ -128,9 +130,9 @@ Exit codes: `0` ok, `1` error, `2` bad usage, `3` the clean finished with failur
 
 Roomy has one prompt for AI agents, kept in [`app/src/agent-prompt.md`](app/src/agent-prompt.md). Pasted as-is into Claude, ChatGPT, Codex or any other agent, it explains the `roomy-cli` commands and the rules: dry-run first, show you the list, and delete only with your approval.
 
-- **Copy for agents:** a button in the app and on [roomy.lh3k.dev](https://roomy.lh3k.dev/#agents) copies the whole prompt in one click.
+- **Copy for agents:** in the app under **CLI & agents** (bottom of the sidebar), and on [roomy.lh3k.dev](https://roomy.lh3k.dev/#agents), one click copies the whole prompt.
 - **`roomy-cli agent-prompt`** prints it.
-- **Skill:** `roomy-cli skill install` writes `~/.agents/skills/roomy/SKILL.md` (skill frontmatter plus the same prompt) for agents that load skills from there. Use `--dir` for another skills folder; `roomy-cli skill print` shows the file.
+- **Skill:** `roomy-cli skill install` writes `~/.agents/skills/roomy/SKILL.md` (skill frontmatter plus the same prompt) for agents that load skills from there; **Install skill** under **CLI & agents** in the app does the same. Use `--dir` for another skills folder; `roomy-cli skill print` shows the file.
 
 All of these come from that one file, so they never drift apart.
 
@@ -160,7 +162,7 @@ cd app
 pnpm tauri build
 ```
 
-On Windows this produces `app/src-tauri/target/release/bundle/nsis/Roomy_0.1.4_x64-setup.exe` and an `.msi` in `bundle/msi/`. On macOS use `pnpm tauri build --target universal-apple-darwin` for a universal `.dmg`.
+On Windows this produces `app/src-tauri/target/release/bundle/nsis/Roomy_0.1.5_x64-setup.exe` and an `.msi` in `bundle/msi/`. On macOS use `pnpm tauri build --target universal-apple-darwin` for a universal `.dmg`.
 
 The bundle also creates signed updater artifacts (`createUpdaterArtifacts`), so a local `pnpm tauri build` needs the updater signing key in the environment: set `TAURI_SIGNING_PRIVATE_KEY` (the key or a path to it) and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Without them the installers are built but the signing step fails.
 

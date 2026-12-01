@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { ChevronRight, FolderOpen, HardDrive, Info, Laptop, RefreshCw, ShieldCheck, Usb } from "lucide-react";
+import { ChevronRight, FolderOpen, HardDrive, Info, Laptop, RefreshCw, ShieldCheck, SquareTerminal, Usb } from "lucide-react";
 import { api, errorText, type AppInfo, type Volume } from "../api";
 import { bytes, percent } from "../format";
+import { CliAgentsDialog } from "./CliAgents";
 import { Mark } from "./Logo";
 import { ThemeToggle } from "./ThemeToggle";
 import { useToasts } from "./Toasts";
@@ -10,6 +11,7 @@ import { UpdateButton } from "./Updater";
 
 export function Home({ info, onScan }: { info: AppInfo | null; onScan: (path: string) => void }) {
   const [volumes, setVolumes] = useState<Volume[] | null>(null);
+  const [showCli, setShowCli] = useState(false);
   const toasts = useToasts();
 
   const load = () => {
@@ -41,6 +43,13 @@ export function Home({ info, onScan }: { info: AppInfo | null; onScan: (path: st
             Roomy
           </div>
           <div style={{ display: "flex", gap: 4 }}>
+            <button
+              className="btn ghost sm"
+              onClick={() => setShowCli(true)}
+              title="roomy-cli, the prompt for AI agents and the Roomy skill"
+            >
+              <SquareTerminal /> CLI & agents
+            </button>
             <UpdateButton version={info?.version} />
             <ThemeToggle />
           </div>
@@ -129,6 +138,7 @@ export function Home({ info, onScan }: { info: AppInfo | null; onScan: (path: st
           </div>
         )}
       </div>
+      {showCli && <CliAgentsDialog platform={info?.platform} onClose={() => setShowCli(false)} />}
     </div>
   );
 }

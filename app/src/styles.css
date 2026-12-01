@@ -1960,9 +1960,15 @@ body:has(.update-card) .toasts {
 .last-clean {
   font-size: 13px;
 }
-.agent-copy {
-  display: inline-flex;
-  align-items: center;
+/* A small, quiet way to "CLI & agents" (the real entry is in the sidebar). */
+.link.quiet-link {
+  margin-left: 10px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.link.quiet-link:hover {
+  color: var(--text);
 }
 .btn.clean-status {
   font-variant-numeric: tabular-nums;
@@ -2152,26 +2158,120 @@ body:has(.update-card) .toasts {
   user-select: text;
 }
 
+/* ---------- CLI & agents ---------- */
+
+.nav-item.cli-entry {
+  margin-top: 10px;
+}
+.cli-section + .cli-section {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+.cli-section h3 {
+  margin: 0 0 4px;
+  font-size: 14.5px;
+}
+.cli-section p {
+  margin: 0 0 10px;
+}
+.cli-section code {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.cli-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.cli-prompt {
+  max-height: 260px;
+  overflow: auto;
+  margin-bottom: 10px;
+}
+.cli-small {
+  font-size: 12.5px;
+}
+.cli-section p.cli-small {
+  margin: 0;
+}
+.cli-status {
+  display: flex;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg);
+  font-size: 13px;
+  margin: 6px 0 10px;
+}
+.cli-status > svg {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+}
+.cli-status > div {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.cli-status svg.ok {
+  color: var(--positive);
+}
+.cli-status svg.warn {
+  color: var(--amber);
+}
+.cli-status-title {
+  font-weight: 650;
+}
+.cli-path,
+.cli-cmd {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.cli-path code {
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.cli-hint {
+  margin-bottom: 10px;
+}
+.cli-cmds {
+  list-style: none;
+  margin: 0 0 10px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.cli-cmd code {
+  user-select: text;
+}
+.cli-cmd .icon-btn {
+  height: 26px;
+  width: 26px;
+}
+.cli-cmd .icon-btn svg,
+.cli-path .icon-btn svg {
+  width: 14px;
+  height: 14px;
+}
+.dialog-foot .cli-docs {
+  margin-right: auto;
+}
+
 /* ---------- Freshness: how up to date the numbers are ---------- */
 
 .freshness {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
   font-size: 12.5px;
   color: var(--muted);
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
-}
-.fresh-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--line-strong);
-  flex: none;
-}
-.freshness.live .fresh-dot {
-  background: var(--positive);
 }
 .stale-chip {
   border: none;
